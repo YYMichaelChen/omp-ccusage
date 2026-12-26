@@ -1,0 +1,29 @@
+{
+	"name": "omp-ccusage",
+	"version": "0.1.0",
+	"description": "ccusage-style Token / cache / cost / upstream-model usage panel and framed reports for omp",
+	"license": "MIT",
+	"type": "module",
+	"private": false,
+	"files": [
+		"index.ts",
+		"README.md",
+		"LICENSE"
+	],
+	"keywords": [
+		"omp",
+		"extension",
+		"ccusage",
+		"token-usage",
+		"cost-tracking"
+	],
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/YYMichaelChen/omp-ccusage.git"
+	},
+	"omp": {
+		"extensions": [
+			"./index.ts"
+		]
+	}
+}

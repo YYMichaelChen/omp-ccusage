@@ -1,0 +1,1128 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
+
+const WIDGET_KEY = 'ccusage-meter';
+
+interface UsageFields {
+	input: unknown;
+	output: unknown;
+	cacheRead: unknown;
+	cacheWrite: unknown;
+	cost: unknown;
+}
+
+interface UsageRow {
+	ts: number;
+	model: string;
+	responseId?: string;
+	usage: { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number };
+}
+
+interface ObsRow {
+	ts: number;
+	responseId: string;
+	requested?: string;
+	reported?: string;
+	source?: string;
+}
+
+interface UpstreamPair {
+	requested?: string;
+	reported?: string;
+	source?: string;
+	count: number;
+	cost: number;
+}
+
+interface UpstreamRecent {
+	ts: number;
+	requested?: string;
+	reported?: string;
+	source?: string;
+	cost?: number;
+}
+
+interface UpstreamSummary {
+	count: number;
+	matched: number;
+	mismatch: number;
+	missing: number;
+	rate: string;
+	pairs: UpstreamPair[];
+}
+
+interface Totals {
+	requests: number;
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cost: number;
+}
+
+type MetricRow = {
+	label: string;
+	totals: Totals;
+	highlight?: boolean;
+	today?: boolean;
+};
+
+interface ModelMetric {
+	model: string;
+	totals: Totals;
+}
+
+type ReportModel =
+	| { kind: 'overview' | 'model'; subtitle: string; summary: MetricRow[]; days?: MetricRow[]; models: ModelMetric[]; totalModelCost: number; upstream?: UpstreamSummary }
+	| { kind: 'today'; subtitle: string; summary: MetricRow[]; models: ModelMetric[]; buckets: MetricRow[]; totalModelCost: number }
+	| { kind: 'daily'; subtitle: string; summary: MetricRow[]; days: MetricRow[] }
+	| { kind: 'upstream'; subtitle: string; upSummary: UpstreamSummary; recent: UpstreamRecent[] };
+
+interface ThemeLike {
+	fg(key: string, text: string): string;
+	bg(key: string, text: string): string;
+	style(tokens: string, text: string): string;
+	bold?(text: string): string;
+	symbols: {
+		box: {
+			topLeft: string;
+			topRight: string;
+			bottomLeft: string;
+			bottomRight: string;
+			horizontal: string;
+			vertical: string;
+			teeRight: string;
+			teeLeft: string;
+		};
+	};
+}
+
+type Placement = 'aboveEditor' | 'belowEditor' | 'off';
+type ColAlign = 'left' | 'right';
+
+interface ColSpec {
+	id: string;
+	header: string;
+	w: number;
+	min: number;
+	align: ColAlign;
+	flex: number;
+	priority: number; // lower survives narrow widths first
+	max?: number;
+}
+
+function toNum(v: unknown): number {
+	return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+}
+
+function toUsageRow(ts: number, model: unknown, u: UsageFields, responseId?: unknown): UsageRow {
+	const rawCost = u.cost;
+	const cost = typeof rawCost === 'number'
+		? rawCost
+		: rawCost !== null && typeof rawCost === 'object' && 'total' in rawCost
+			? toNum(rawCost.total)
+			: 0;
+	return {
+		ts,
+		model: typeof model === 'string' && model.length > 0 ? model : 'unknown',
+		...(typeof responseId === 'string' && responseId ? { responseId } : {}),
+		usage: {
+			input: toNum(u.input),
+			output: toNum(u.output),
+			cacheRead: toNum(u.cacheRead),
+			cacheWrite: toNum(u.cacheWrite),
+			cost,
+		},
+	};
+}
+
+function toObsRow(ts: number, data: unknown): ObsRow | undefined {
+	if (typeof data !== 'object' || data === null || !('responseId' in data) || typeof data.responseId !== 'string' || !Number.isFinite(ts)) return undefined;
+	const pick = (k: string): string | undefined => k in data && typeof Reflect.get(data, k) === 'string' ? String(Reflect.get(data, k)) : undefined;
+	const requested = pick('requested');
+	const reported = pick('reported');
+	const source = pick('source');
+	return {
+		ts,
+		responseId: data.responseId,
+		...(requested ? { requested } : {}),
+		...(reported ? { reported } : {}),
+		...(source ? { source } : {}),
+	};
+}
+
+function parseSessionLine(line: string): { row?: UsageRow; obs?: ObsRow } {
+	const hasUpstream = line.includes('"upstream-model"');
+	const hasAssistant = line.includes('"assistant"') && line.includes('"usage"');
+	if (!hasUpstream && !hasAssistant) return {};
+	try {
+		const o: unknown = JSON.parse(line);
+		if (typeof o !== 'object' || o === null || !('type' in o)) return {};
+		if (hasUpstream && o.type === 'custom' && 'customType' in o && o.customType === 'upstream-model' && 'data' in o) {
+			const tsRaw = 'timestamp' in o ? o.timestamp : undefined;
+			const ts = typeof tsRaw === 'string' ? Date.parse(tsRaw) : typeof tsRaw === 'number' ? tsRaw : NaN;
+			const obs = toObsRow(ts, o.data);
+			return obs ? { obs } : {};
+		}
+		if (!hasAssistant || o.type !== 'message' || !('message' in o)) return {};
+		const m = o.message;
+		if (typeof m !== 'object' || m === null || !('role' in m) || m.role !== 'assistant' || !('usage' in m)) return {};
+		const u = m.usage;
+		if (typeof u !== 'object' || u === null || !('input' in u) || !('output' in u) || !('cost' in u)) return {};
+		const tsRaw = 'timestamp' in m ? m.timestamp : undefined;
+		const ts = typeof tsRaw === 'number' ? tsRaw : 'timestamp' in o && typeof o.timestamp === 'string' ? Date.parse(o.timestamp) : NaN;
+		if (!Number.isFinite(ts)) return {};
+		const row = toUsageRow(ts, 'model' in m ? m.model : undefined, {
+			input: u.input,
+			output: u.output,
+			cacheRead: 'cacheRead' in u ? u.cacheRead : 0,
+			cacheWrite: 'cacheWrite' in u ? u.cacheWrite : 0,
+			cost: u.cost,
+		}, 'responseId' in m ? m.responseId : undefined);
+		return { row };
+	} catch {
+		return {};
+	}
+}
+
+function upstreamRate(matched: number, count: number): string {
+	return count > 0 ? ((matched / count) * 100).toFixed(1) + '%' : '—';
+}
+
+function buildUpstreamSummary(obs: ObsRow[], rows: UsageRow[]): UpstreamSummary {
+	const usageByResp = new Map<string, UsageRow['usage']>();
+	for (const r of rows) if (r.responseId) usageByResp.set(r.responseId, r.usage);
+
+	const pairMap = new Map<string, UpstreamPair>();
+	let matched = 0;
+	let mismatch = 0;
+	let missing = 0;
+	for (const o of obs) {
+		if (o.reported) {
+			if (o.requested && o.reported === o.requested) matched += 1;
+			else mismatch += 1;
+		} else missing += 1;
+
+		const key = `${o.requested ?? ''}\u0000${o.reported ?? ''}\u0000${o.reported ? '' : (o.source ?? '')}`;
+		const p = pairMap.get(key) ?? { requested: o.requested, reported: o.reported, source: o.source, count: 0, cost: 0 };
+		p.count += 1;
+		const u = usageByResp.get(o.responseId);
+		if (u) p.cost += u.cost;
+		pairMap.set(key, p);
+	}
+	const pairs = [...pairMap.values()].sort((a, b) => b.count - a.count || b.cost - a.cost);
+	return { count: obs.length, matched, mismatch, missing, rate: upstreamRate(matched, obs.length), pairs };
+}
+
+function addUsage(t: Totals, u: UsageRow['usage']): void {
+	t.requests += 1;
+	t.input += u.input;
+	t.output += u.output;
+	t.cacheRead += u.cacheRead;
+	t.cacheWrite += u.cacheWrite;
+	t.cost += u.cost;
+}
+
+function sumRows(rows: UsageRow[]): Totals {
+	const t: Totals = { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+	for (const r of rows) addUsage(t, r.usage);
+	return t;
+}
+
+function cacheRatio(t: Totals): number | null {
+	const denom = t.input + t.cacheRead + t.cacheWrite;
+	return denom > 0 ? t.cacheRead / denom : null;
+}
+
+function hitRate(t: Totals): string {
+	const r = cacheRatio(t);
+	return r === null ? '—' : (r * 100).toFixed(1) + '%';
+}
+
+function fmtTokens(n: number): string {
+	if (n >= 1_000_000_000) return (n / 1_000_000_000).toFixed(2) + 'B';
+	if (n >= 1_000_000) return (n / 1_000_000).toFixed(2) + 'M';
+	if (n >= 1_000) return (n / 1_000).toFixed(1) + 'k';
+	return String(Math.round(n));
+}
+
+function fmtCost(n: number): string {
+	if (n === 0) return '$0.00';
+	if (n < 0.01) return '$' + n.toFixed(4);
+	return '$' + n.toFixed(2);
+}
+
+function localDayKey(ts: number): string {
+	const d = new Date(ts);
+	const p = (v: number) => String(v).padStart(2, '0');
+	return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function startOfLocalDay(d: Date): number {
+	return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+
+function cpWidth(cp: number): number {
+	if (cp >= 0x2e80 || (cp >= 0x1100 && cp <= 0x115f)) return 2;
+	return 1;
+}
+
+function plainWidth(s: string): number {
+	const plain = s.replace(ANSI_RE, '');
+	let w = 0;
+	for (const ch of plain) w += cpWidth(ch.codePointAt(0) ?? 0);
+	return w;
+}
+
+function truncatePlain(s: string, maxW: number): string {
+	if (maxW <= 0) return '';
+	if (plainWidth(s) <= maxW) return s;
+	if (maxW === 1) return '…';
+	let w = 0;
+	let out = '';
+	for (const ch of s) {
+		const cw = cpWidth(ch.codePointAt(0) ?? 0);
+		if (w + cw > maxW - 1) break;
+		out += ch;
+		w += cw;
+	}
+	return out + '…';
+}
+
+function fitPlain(s: string, width: number, align: ColAlign = 'left'): string {
+	const t = truncatePlain(s, width);
+	const w = plainWidth(t);
+	const pad = ' '.repeat(Math.max(0, width - w));
+	return align === 'right' ? pad + t : t + pad;
+}
+
+function padAnsi(s: string, width: number): string {
+	const w = plainWidth(s);
+	if (w <= width) return s + ' '.repeat(Math.max(0, width - w));
+	// Truncate while keeping SGR sequences intact so outer colors never bleed.
+	let out = '';
+	let used = 0;
+	let i = 0;
+	while (i < s.length && used < width) {
+		if (s[i] === '\x1b') {
+			const m = /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(s.slice(i));
+			if (m) {
+				out += m[0];
+				i += m[0].length;
+				continue;
+			}
+		}
+		const cp = s.codePointAt(i) ?? 0;
+		const ch = String.fromCodePoint(cp);
+		const cw = cpWidth(cp);
+		if (used + cw > width) break;
+		out += ch;
+		used += cw;
+		i += ch.length;
+	}
+	return out + '\x1b[39m\x1b[22m' + ' '.repeat(Math.max(0, width - used));
+}
+
+function wrapPlain(s: string, width: number): string[] {
+	if (width < 8 || plainWidth(s) <= width) return [truncatePlain(s, width)];
+	// Pack space-separated phrases so ASCII tokens never split mid-word.
+	const lines: string[] = [];
+	let cur = '';
+	for (const seg of s.split(/\s+/)) {
+		if (!seg) continue;
+		const cand = cur ? cur + ' ' + seg : seg;
+		if (plainWidth(cand) <= width) {
+			cur = cand;
+			continue;
+		}
+		if (cur) lines.push(cur);
+		cur = plainWidth(seg) <= width ? seg : truncatePlain(seg, width);
+	}
+	if (cur) lines.push(cur);
+	return lines.length > 0 ? lines : [''];
+}
+
+function boldOf(theme: ThemeLike, s: string): string {
+	return theme.bold ? theme.bold(s) : theme.style('strong', s);
+}
+
+function styleCache(theme: ThemeLike, t: Totals): string {
+	const r = cacheRatio(t);
+	const txt = hitRate(t);
+	if (r === null) return theme.fg('dim', txt);
+	if (r >= 0.9) return theme.fg('success', txt);
+	if (r < 0.7) return theme.fg('warning', txt);
+	return txt;
+}
+
+function barStr(ratio: number, width: number, theme: ThemeLike): string {
+	if (width <= 0) return '';
+	const r = Number.isFinite(ratio) ? Math.max(0, Math.min(1, ratio)) : 0;
+	let filled = Math.round(r * width);
+	if (r > 0 && filled === 0 && width >= 4) filled = 1;
+	return theme.fg('accent', '█'.repeat(filled)) + theme.fg('dim', '░'.repeat(width - filled));
+}
+
+function shareCell(ratio: number, width: number, theme: ThemeLike): string {
+	const barW = Math.max(2, width - 6);
+	const pct = Math.round(Math.max(0, Math.min(1, ratio)) * 100) + '%';
+	return barStr(ratio, barW, theme) + ' ' + theme.fg('muted', fitPlain(pct, 5, 'right'));
+}
+
+function layoutCols(specs: ColSpec[], availW: number, gapW: number): { spec: ColSpec; width: number }[] {
+	const gapTotal = (n: number) => Math.max(0, n - 1) * gapW;
+	const byPriority = [...specs].sort((a, b) => a.priority - b.priority);
+	const chosen: ColSpec[] = [];
+	for (const s of byPriority) {
+		const minSum = [...chosen, s].reduce((a, c) => a + c.min, 0) + gapTotal(chosen.length + 1);
+		if (minSum <= availW || chosen.length === 0) chosen.push(s);
+	}
+	const order = new Map(specs.map((s, i) => [s, i]));
+	chosen.sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
+
+	const widths = chosen.map((s) => s.w);
+	const budget = availW - gapTotal(chosen.length);
+	let total = widths.reduce((a, b) => a + b, 0);
+	let guard = 0;
+	// Shrink columns with the most slack above min first so no single column collapses.
+	while (total > budget && guard++ < 5000) {
+		let best = -1;
+		for (let i = 0; i < widths.length; i++) {
+			if (widths[i] <= chosen[i].min) continue;
+			if (best < 0 || widths[i] - chosen[i].min > widths[best] - chosen[best].min) best = i;
+		}
+		if (best < 0) break;
+		widths[best] -= 1;
+		total -= 1;
+	}
+	guard = 0;
+	while (total < budget && guard++ < 5000) {
+		let grew = false;
+		for (let i = 0; i < widths.length && total < budget; i++) {
+			if (chosen[i].flex <= 0 || widths[i] >= (chosen[i].max ?? Infinity)) continue;
+			widths[i] += 1;
+			total += 1;
+			grew = true;
+		}
+		if (!grew) break;
+	}
+	return chosen.map((spec, i) => ({ spec, width: widths[i] }));
+}
+
+function maxCellWidth(values: string[], floor: number): number {
+	return Math.max(floor, ...values.map((v) => plainWidth(v)));
+}
+
+interface TableLine {
+	text: string;
+	band?: boolean;
+}
+
+function renderMetricTable(
+	rows: MetricRow[],
+	innerW: number,
+	labelHeader: string,
+	barField: 'cost' | 'ratio' | null,
+	theme: ThemeLike,
+): TableLine[] {
+	const labelW = maxCellWidth(rows.map((r) => r.label).concat(labelHeader), 4);
+	const specs: ColSpec[] = [
+		{ id: 'label', header: labelHeader, w: labelW, min: Math.min(labelW, 10), align: 'left', flex: 0, priority: 0 },
+		{ id: 'req', header: '请求', w: 6, min: maxCellWidth(rows.map((r) => String(r.totals.requests)), 2), align: 'right', flex: 1, priority: 5 },
+		{ id: 'in', header: '输入', w: 10, min: maxCellWidth(rows.map((r) => fmtTokens(r.totals.input)), 4), align: 'right', flex: 1, priority: 2 },
+		{ id: 'out', header: '输出', w: 9, min: maxCellWidth(rows.map((r) => fmtTokens(r.totals.output)), 4), align: 'right', flex: 1, priority: 4 },
+		{ id: 'cache', header: '缓存', w: 8, min: maxCellWidth(rows.map((r) => hitRate(r.totals)), 4), align: 'right', flex: 1, priority: 3 },
+		{ id: 'cost', header: '费用', w: 10, min: maxCellWidth(rows.map((r) => fmtCost(r.totals.cost)), 5), align: 'right', flex: 1, priority: 1 },
+	];
+	if (barField) {
+		specs.push({ id: 'bar', header: '费用趋势', w: 16, min: 10, align: 'left', flex: 2, max: 30, priority: 6 });
+	}
+	const gapW = innerW >= 58 ? 2 : 1;
+	const cols = layoutCols(specs, innerW, gapW);
+	const gap = ' '.repeat(gapW);
+
+	const headerLine = cols.map(({ spec, width }) => theme.style('muted strong', fitPlain(spec.header, width, spec.align))).join(gap);
+	const out: TableLine[] = [{ text: headerLine }];
+
+	const maxCost = Math.max(0, ...rows.map((r) => r.totals.cost));
+	for (const r of rows) {
+		const cells = cols.map(({ spec, width }) => {
+			switch (spec.id) {
+				case 'label': {
+					const p = fitPlain(r.label, width);
+					return r.today ? theme.style('accent strong', p) : r.highlight ? boldOf(theme, p) : p;
+				}
+				case 'req': return fitPlain(String(r.totals.requests), width, 'right');
+				case 'in': return fitPlain(fmtTokens(r.totals.input), width, 'right');
+				case 'out': return fitPlain(fmtTokens(r.totals.output), width, 'right');
+				case 'cache': return padLeftAnsi(styleCache(theme, r.totals), width);
+				case 'cost': {
+					const c = fitPlain(fmtCost(r.totals.cost), width, 'right');
+					return r.highlight ? theme.style('accent strong', c) : theme.fg('warning', c);
+				}
+				default: return barStr(maxCost > 0 && barField === 'cost' ? r.totals.cost / maxCost : 0, width, theme);
+			}
+		});
+		out.push({ text: cells.join(gap), band: r.today });
+	}
+	return out;
+}
+
+function renderModelTable(models: ModelMetric[], totalCost: number, innerW: number, theme: ThemeLike): string[] {
+	const specs: ColSpec[] = [
+		{ id: 'model', header: '模型', w: 20, min: 14, align: 'left', flex: 3, priority: 0 },
+		{ id: 'req', header: '请求', w: 6, min: maxCellWidth(models.map((m) => String(m.totals.requests)), 2), align: 'right', flex: 1, priority: 5 },
+		{ id: 'in', header: '输入', w: 10, min: maxCellWidth(models.map((m) => fmtTokens(m.totals.input)), 4), align: 'right', flex: 1, priority: 2 },
+		{ id: 'out', header: '输出', w: 9, min: maxCellWidth(models.map((m) => fmtTokens(m.totals.output)), 4), align: 'right', flex: 1, priority: 4 },
+		{ id: 'cache', header: '缓存', w: 8, min: maxCellWidth(models.map((m) => hitRate(m.totals)), 4), align: 'right', flex: 1, priority: 3 },
+		{ id: 'cost', header: '费用', w: 10, min: maxCellWidth(models.map((m) => fmtCost(m.totals.cost)), 5), align: 'right', flex: 1, priority: 1 },
+		{ id: 'share', header: '占比', w: 16, min: 14, align: 'left', flex: 0, priority: 6 },
+	];
+	const gapW = innerW >= 58 ? 2 : 1;
+	const cols = layoutCols(specs, innerW, gapW);
+	const gap = ' '.repeat(gapW);
+	const headerLine = cols.map(({ spec, width }) => theme.style('muted strong', fitPlain(spec.header, width, spec.align))).join(gap);
+	const out = [headerLine];
+
+	for (const m of models) {
+		const share = totalCost > 0 ? m.totals.cost / totalCost : 0;
+		const cells = cols.map(({ spec, width }) => {
+			switch (spec.id) {
+				case 'model': return fitPlain(m.model, width);
+				case 'req': return fitPlain(String(m.totals.requests), width, 'right');
+				case 'in': return fitPlain(fmtTokens(m.totals.input), width, 'right');
+				case 'out': return fitPlain(fmtTokens(m.totals.output), width, 'right');
+				case 'cache': return padLeftAnsi(styleCache(theme, m.totals), width);
+				case 'cost': return theme.fg('warning', fitPlain(fmtCost(m.totals.cost), width, 'right'));
+				default: return shareCell(share, width, theme);
+			}
+		});
+		out.push(cells.join(gap));
+	}
+	return out;
+}
+
+function padLeftAnsi(s: string, width: number): string {
+	const w = plainWidth(s);
+	return w >= width ? s : ' '.repeat(width - w) + s;
+}
+
+function upstreamStatus(o: { requested?: string; reported?: string; source?: string }, theme: ThemeLike): string {
+	if (!o.reported) return theme.fg('dim', o.source ? '未返回' : '未观测');
+	if (o.reported === o.requested) return theme.fg('success', '一致');
+	return theme.fg('warning', '不一致');
+}
+
+function upstreamReportedCell(o: { requested?: string; reported?: string }, width: number, theme: ThemeLike): string {
+	if (!o.reported) return theme.fg('dim', fitPlain('未返回', width));
+	const plain = fitPlain(o.reported, width);
+	return o.requested && o.reported !== o.requested ? theme.fg('warning', plain) : plain;
+}
+
+function renderUpstreamPairTable(pairs: UpstreamPair[], innerW: number, theme: ThemeLike): TableLine[] {
+	const specs: ColSpec[] = [
+		{ id: 'req', header: '请求模型', w: 20, min: 10, align: 'left', flex: 3, priority: 1 },
+		{ id: 'reported', header: '上游返回', w: 20, min: 10, align: 'left', flex: 3, priority: 0 },
+		{ id: 'count', header: '次数', w: 6, min: 4, align: 'right', flex: 1, priority: 2 },
+		{ id: 'cost', header: '费用', w: 10, min: 7, align: 'right', flex: 1, priority: 4 },
+		{ id: 'status', header: '状态', w: 7, min: 6, align: 'left', flex: 0, priority: 3 },
+	];
+	const gapW = innerW >= 56 ? 2 : 1;
+	const cols = layoutCols(specs, innerW, gapW);
+	const gap = ' '.repeat(gapW);
+	const headerLine = cols.map(({ spec, width }) => theme.style('muted strong', fitPlain(spec.header, width, spec.align))).join(gap);
+	const out: TableLine[] = [{ text: headerLine }];
+
+	for (const p of pairs) {
+		const o = { requested: p.requested, reported: p.reported, source: p.source };
+		const cells = cols.map(({ spec, width }) => {
+			if (spec.id === 'req') return fitPlain(p.requested ?? '未知', width);
+			if (spec.id === 'reported') return upstreamReportedCell(o, width, theme);
+			if (spec.id === 'count') return fitPlain(String(p.count), width, 'right');
+			if (spec.id === 'cost') return theme.fg('warning', fitPlain(fmtCost(p.cost), width, 'right'));
+			return padAnsi(upstreamStatus(o, theme), width);
+		});
+		out.push({ text: cells.join(gap) });
+	}
+	return out;
+}
+
+function renderUpstreamRecentTable(recent: UpstreamRecent[], innerW: number, theme: ThemeLike): TableLine[] {
+	const specs: ColSpec[] = [
+		{ id: 'time', header: '时间', w: 11, min: 11, align: 'left', flex: 0, priority: 3 },
+		{ id: 'req', header: '请求模型', w: 18, min: 10, align: 'left', flex: 2, priority: 2 },
+		{ id: 'reported', header: '上游返回', w: 18, min: 10, align: 'left', flex: 2, priority: 0 },
+		{ id: 'cost', header: '费用', w: 10, min: 7, align: 'right', flex: 1, priority: 4 },
+		{ id: 'status', header: '结果', w: 7, min: 6, align: 'left', flex: 0, priority: 1 },
+	];
+	const gapW = innerW >= 58 ? 2 : 1;
+	const cols = layoutCols(specs, innerW, gapW);
+	const gap = ' '.repeat(gapW);
+	const headerLine = cols.map(({ spec, width }) => theme.style('muted strong', fitPlain(spec.header, width, spec.align))).join(gap);
+	const out: TableLine[] = [{ text: headerLine }];
+
+	const p2 = (v: number) => String(v).padStart(2, '0');
+	for (const r of recent) {
+		const d = new Date(r.ts);
+		const timeText = `${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+		const cells = cols.map(({ spec, width }) => {
+			if (spec.id === 'time') return theme.fg('muted', fitPlain(timeText, width));
+			if (spec.id === 'req') return fitPlain(r.requested ?? '未知', width);
+			if (spec.id === 'reported') return upstreamReportedCell(r, width, theme);
+			if (spec.id === 'cost') return theme.fg('warning', fitPlain(r.cost !== undefined ? fmtCost(r.cost) : '—', width, 'right'));
+			return padAnsi(upstreamStatus(r, theme), width);
+		});
+		out.push({ text: cells.join(gap) });
+	}
+	return out;
+}
+
+// Frame border built as: ╭─ <title> ───...─── <badge> ─╮ (all rows exactly outerW cells).
+function topFrameBorder(title: string, badge: string, outerW: number, theme: ThemeLike): string {
+	const b = theme.symbols.box;
+	const frameFg = (s: string) => theme.fg('border', s);
+	let titleText = truncatePlain(title, Math.max(4, outerW - 8));
+	let badgeText = badge && plainWidth(badge) <= outerW - plainWidth(titleText) - 12 ? badge : '';
+	let titleW = plainWidth(titleText);
+	let badgeW = plainWidth(badgeText);
+	let fill = outerW - (titleW + (badgeText ? badgeW + 8 : 5));
+	while (fill < 3 && badgeText) {
+		badgeText = '';
+		badgeW = 0;
+		fill = outerW - (titleW + 5);
+	}
+	if (fill < 2) {
+		titleText = truncatePlain(titleText, Math.max(2, outerW - 7));
+		titleW = plainWidth(titleText);
+		fill = Math.max(1, outerW - (titleW + 5));
+	}
+	const parts = [
+		frameFg(b.topLeft + b.horizontal + ' '),
+		theme.style('accent strong', titleText),
+		frameFg(' ' + b.horizontal.repeat(fill)),
+	];
+	if (badgeText) parts.push(frameFg(' '), theme.fg('muted', badgeText), frameFg(' ' + b.horizontal));
+	parts.push(frameFg(b.topRight));
+	return parts.join('');
+}
+
+function labeledDivider(title: string, meta: string, outerW: number, theme: ThemeLike): string {
+	const b = theme.symbols.box;
+	const muted = (s: string) => theme.fg('borderMuted', s);
+	const titleText = truncatePlain(title, Math.max(4, outerW - 10));
+	const titleW = plainWidth(titleText);
+	const showMeta = meta !== '' && plainWidth(meta) <= outerW - titleW - 12;
+	const metaText = showMeta ? meta : '';
+	const metaW = plainWidth(metaText);
+	const fill = Math.max(1, outerW - (titleW + (metaText ? metaW + 8 : 5)));
+	const parts = [
+		muted(b.teeRight + b.horizontal + ' '),
+		theme.style('accent strong', titleText),
+		muted(' ' + b.horizontal.repeat(fill)),
+	];
+	if (metaText) parts.push(muted(' '), theme.fg('dim', metaText), muted(' ' + b.horizontal));
+	parts.push(muted(b.teeLeft));
+	return parts.join('');
+}
+
+function bottomFrameBorder(hint: string, outerW: number, theme: ThemeLike): string {
+	const b = theme.symbols.box;
+	const frameFg = (s: string) => theme.fg('border', s);
+	const hintW = plainWidth(hint);
+	if (hint && hintW <= outerW - 7) {
+		const fill = outerW - (hintW + 5); // ╰─(3) + hint + ' '(1) + ─*fill + ╯(1)
+		return frameFg(`${b.bottomLeft}${b.horizontal} `) + theme.fg('muted', hint) + frameFg(' ' + b.horizontal.repeat(fill) + b.bottomRight);
+	}
+	return frameFg(`${b.bottomLeft}${b.horizontal.repeat(outerW - 2)}${b.bottomRight}`);
+}
+
+function renderCard(model: ReportModel, width: number, theme: ThemeLike): string[] {
+	const outerW = Math.max(30, Math.min(width - 1, 108));
+	const innerW = outerW - 6; // 2-space padding on each side inside the frame
+	const b = theme.symbols.box;
+	const railFg = (s: string) => theme.fg('border', s);
+
+	const rows: string[] = [];
+	const pushBody = (line: string | TableLine) => {
+		const content = typeof line === 'string' ? line : line.text;
+		const padded = padAnsi(content, innerW);
+		const inner = theme.bg(typeof line !== 'string' && line.band ? 'selectedBg' : 'customMessageBg', '  ' + padded + '  ');
+		rows.push(railFg(b.vertical) + inner + railFg(b.vertical));
+	};
+	const pushBlank = () => rows.push(railFg(b.vertical) + theme.bg('customMessageBg', ' '.repeat(outerW - 2)) + railFg(b.vertical));
+
+	rows.push(topFrameBorder('Token 用量', model.subtitle, outerW, theme));
+
+	const pushTableSection = (title: string | null, meta: string, lines: TableLine[]) => {
+		if (title) rows.push(labeledDivider(title, meta, outerW, theme));
+		for (const l of lines) pushBody(l);
+	};
+	const toLines = (texts: string[]): TableLine[] => texts.map((text) => ({ text }));
+
+	if (model.kind === 'overview' || model.kind === 'model') {
+		pushTableSection(null, '', renderMetricTable(model.summary, innerW, '范围', null, theme));
+		if (model.days && model.days.length > 0) {
+			const peak = model.days.reduce((a, r) => (r.totals.cost > a.totals.cost ? r : a), model.days[0]);
+			pushTableSection('近 14 天趋势', `峰值 ${peak.label.slice(5)} · ${fmtCost(peak.totals.cost)}`, renderMetricTable(model.days, innerW, '日期', 'cost', theme));
+		}
+		const modelTitle = model.kind === 'model' ? '近 30 天模型' : '近 30 天 Top 模型';
+		pushTableSection(modelTitle, `${model.kind === 'model' ? `共 ${model.models.length} 个模型` : '按费用排序'} · 总费用 ${fmtCost(model.totalModelCost)}`, toLines(renderModelTable(model.models, model.totalModelCost, innerW, theme)));
+	} else if (model.kind === 'today') {
+		pushTableSection(null, '', renderMetricTable(model.summary, innerW, '范围', null, theme));
+		if (model.models.length > 0) {
+			pushTableSection('模型明细', `共 ${model.models.length} 个模型`, toLines(renderModelTable(model.models, model.totalModelCost, innerW, theme)));
+		}
+		if (model.buckets.length > 0) {
+			pushTableSection('时段分布（5 小时）', '', renderMetricTable(model.buckets, innerW, '时段', 'cost', theme));
+		}
+	} else if (model.kind === 'daily') {
+		pushTableSection(null, '', renderMetricTable(model.summary, innerW, '范围', null, theme));
+		const peak = model.days.length > 0 ? model.days.reduce((a, r) => (r.totals.cost > a.totals.cost ? r : a), model.days[0]) : undefined;
+		pushTableSection('每日明细', peak ? `峰值 ${peak.label} · ${fmtCost(peak.totals.cost)}` : '', renderMetricTable(model.days, innerW, '日期', 'cost', theme));
+	} else if (model.kind === 'upstream') {
+		const s = model.upSummary;
+		const rateCell = s.count > 0 ? theme.fg(s.mismatch > 0 ? 'warning' : 'success', s.rate) : theme.fg('dim', s.rate);
+		const segs = [
+			theme.fg('muted', '捕获 ') + boldOf(theme, String(s.count)),
+			theme.fg('muted', '一致率 ') + rateCell,
+			theme.fg('muted', '不一致 ') + (s.mismatch > 0 ? theme.fg('warning', boldOf(theme, String(s.mismatch))) : theme.fg('dim', String(s.mismatch))),
+			theme.fg('muted', '未返回 ') + (s.missing > 0 ? theme.fg('warning', boldOf(theme, String(s.missing))) : theme.fg('dim', String(s.missing))),
+		];
+		const single = segs.join('    ');
+		if (plainWidth(single) <= innerW) pushBody(single);
+		else {
+			pushBody(segs[0] + '    ' + segs[1]);
+			pushBody(segs[2] + '    ' + segs[3]);
+		}
+		pushTableSection('映射分布', `共 ${s.pairs.length} 种映射`, renderUpstreamPairTable(s.pairs, innerW, theme));
+		pushTableSection('最近捕获记录', `最新在前 · ${model.recent.length} 条`, renderUpstreamRecentTable(model.recent, innerW, theme));
+	}
+
+	if (model.kind === 'overview' && model.upstream && model.upstream.count > 0) {
+		pushTableSection('上游模型', `${model.upstream.count} 次 · 一致率 ${model.upstream.rate} · /ccusage upstream`, renderUpstreamPairTable(model.upstream.pairs.slice(0, 4), innerW, theme));
+	}
+
+	pushBlank();
+	const footnote = model.kind === 'upstream'
+		? '数据来源：upstream-model 捕获 · 费用按 responseId 关联 · /upstream 可快速查看当前分支'
+		: '输入=非缓存输入 · 命中率=cacheRead/总输入 · API 等效估算';
+	for (const wrapped of wrapPlain(footnote, innerW)) {
+		pushBody(theme.fg('dim', wrapped));
+	}
+	rows.push(bottomFrameBorder('/ccusage today · daily N · model · upstream', outerW, theme));
+	return rows;
+}
+
+function renderPlainFallback(model: ReportModel): string {
+	const lines: string[] = [];
+	if (model.kind === 'upstream') {
+		lines.push(`上游捕获 ${model.upSummary.count} 次，一致率 ${model.upSummary.rate}，不一致 ${model.upSummary.mismatch}，未返回 ${model.upSummary.missing}`);
+		for (const p of model.upSummary.pairs) lines.push(`${p.requested ?? '未知'} -> ${p.reported ?? '未返回'}  次数 ${p.count}  ${fmtCost(p.cost)}`);
+		lines.push('');
+		for (const r of model.recent) lines.push(`${localDayKey(r.ts)}  ${r.requested ?? '未知'} -> ${r.reported ?? '未返回'}  ${r.cost !== undefined ? fmtCost(r.cost) : '—'}`);
+		return lines.join('\n');
+	}
+	const row = (r: MetricRow) => `${r.label}  请求 ${r.totals.requests}  输入 ${fmtTokens(r.totals.input)}  输出 ${fmtTokens(r.totals.output)}  缓存 ${hitRate(r.totals)}  ${fmtCost(r.totals.cost)}`;
+	for (const r of model.summary) lines.push(row(r));
+	if (model.kind === 'overview' || model.kind === 'model' || model.kind === 'daily') {
+		if (model.days) {
+			lines.push('');
+			for (const r of model.days) lines.push(row(r));
+		}
+		if ('models' in model && model.models) {
+			lines.push('');
+			for (const m of model.models) lines.push(`${m.model}  请求 ${m.totals.requests}  输入 ${fmtTokens(m.totals.input)}  输出 ${fmtTokens(m.totals.output)}  缓存 ${hitRate(m.totals)}  ${fmtCost(m.totals.cost)}`);
+		}
+	} else if (model.kind === 'today') {
+		for (const m of model.models) lines.push(`${m.model}  请求 ${m.totals.requests}  ${fmtCost(m.totals.cost)}`);
+		for (const r of model.buckets) lines.push(row(r));
+	}
+	return lines.join('\n');
+}
+
+function sessionRows(ctx: ExtensionContext): UsageRow[] {
+	const out: UsageRow[] = [];
+	for (const entry of ctx.sessionManager.getBranch()) {
+		if (entry.type !== 'message') continue;
+		const msg = entry.message;
+		if (msg.role !== 'assistant' || !msg.usage) continue;
+		const ts = typeof msg.timestamp === 'number' ? msg.timestamp : Date.parse(entry.timestamp);
+		out.push(toUsageRow(ts, msg.model, {
+			input: msg.usage.input,
+			output: msg.usage.output,
+			cacheRead: msg.usage.cacheRead,
+			cacheWrite: msg.usage.cacheWrite,
+			cost: msg.usage.cost,
+		}));
+	}
+	return out;
+}
+
+function isReportModel(v: unknown): v is ReportModel {
+	if (typeof v !== 'object' || v === null || !('kind' in v) || !('subtitle' in v)) return false;
+	const kind = v.kind;
+	if (typeof kind !== 'string' || !['overview', 'model', 'today', 'daily', 'upstream'].includes(kind)) return false;
+	if (typeof v.subtitle !== 'string') return false;
+	if (kind === 'upstream') return 'upSummary' in v && typeof v.upSummary === 'object' && v.upSummary !== null && 'recent' in v && Array.isArray(v.recent);
+	if (!('summary' in v) || !Array.isArray(v.summary)) return false;
+	if (kind === 'today') return 'models' in v && Array.isArray(v.models) && 'buckets' in v && Array.isArray(v.buckets) && 'totalModelCost' in v && typeof v.totalModelCost === 'number';
+	if (kind === 'daily') return 'days' in v && Array.isArray(v.days);
+	return 'models' in v && Array.isArray(v.models) && 'totalModelCost' in v && typeof v.totalModelCost === 'number';
+}
+
+export default function ccusageMeter(pi: ExtensionAPI) {
+	const cache = new Map<string, { mtimeMs: number; size: number; rows: UsageRow[]; obs: ObsRow[] }>();
+	let placement: Placement = 'aboveEditor';
+	let lastTodayScan = 0;
+	let cachedToday: UsageRow[] = [];
+	let cachedTodayObs: ObsRow[] = [];
+
+	function sessionsRoot(ctx: ExtensionContext): string {
+		const f = ctx.sessionManager.getSessionFile();
+		if (f) return path.dirname(path.dirname(f));
+		return path.join(os.homedir(), '.omp', 'agent', 'sessions');
+	}
+
+	function readData(ctx: ExtensionContext, minTimeMs: number): { rows: UsageRow[]; obs: ObsRow[] } {
+		const root = sessionsRoot(ctx);
+		let dirs: string[];
+		try {
+			dirs = fs.readdirSync(root).filter((d) => {
+				try { return fs.statSync(path.join(root, d)).isDirectory(); } catch { return false; }
+			});
+		} catch {
+			return { rows: [], obs: [] };
+		}
+		const all: UsageRow[] = [];
+		const allObs: ObsRow[] = [];
+		for (const dir of dirs) {
+			const dirPath = path.join(root, dir);
+			let files: string[];
+			try { files = fs.readdirSync(dirPath).filter((f) => f.endsWith('.jsonl')); } catch { continue; }
+			for (const f of files) {
+				const fp = path.join(dirPath, f);
+				let st: fs.Stats;
+				try { st = fs.statSync(fp); } catch { continue; }
+				const hit = cache.get(fp);
+				if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+					for (const r of hit.rows) if (r.ts >= minTimeMs) all.push(r);
+					for (const o of hit.obs) if (o.ts >= minTimeMs) allObs.push(o);
+					continue;
+				}
+				// A file last written before the window start cannot contain newer entries;
+				// do not cache an empty result, or wider windows would miss this file later.
+				if (st.mtimeMs < minTimeMs) continue;
+				const rows: UsageRow[] = [];
+				const obs: ObsRow[] = [];
+				try {
+					for (const line of fs.readFileSync(fp, 'utf8').split('\n')) {
+						const parsed = parseSessionLine(line);
+						if (parsed.row) rows.push(parsed.row);
+						if (parsed.obs) obs.push(parsed.obs);
+					}
+				} catch { continue; }
+				cache.set(fp, { mtimeMs: st.mtimeMs, size: st.size, rows, obs });
+				for (const r of rows) if (r.ts >= minTimeMs) all.push(r);
+				for (const o of obs) if (o.ts >= minTimeMs) allObs.push(o);
+			}
+		}
+		return { rows: all, obs: allObs };
+	}
+
+	function readRows(ctx: ExtensionContext, minTimeMs: number): UsageRow[] {
+		return readData(ctx, minTimeMs).rows;
+	}
+
+	function collectUpstream(ctx: ExtensionContext, minTimeMs: number): { obs: ObsRow[]; rows: UsageRow[] } {
+		const { rows, obs } = readData(ctx, minTimeMs);
+		// Merge in-memory branch entries in case the session file write has not landed yet.
+		const byResp = new Map<string, ObsRow>();
+		for (const o of obs) byResp.set(o.responseId, o);
+		for (const entry of ctx.sessionManager.getBranch()) {
+			if (entry.type !== 'custom' || entry.customType !== 'upstream-model') continue;
+			const ts = Date.parse(entry.timestamp);
+			const o = toObsRow(Number.isFinite(ts) ? ts : Date.now(), entry.data);
+			if (o) byResp.set(o.responseId, o);
+		}
+		return { obs: [...byResp.values()].filter((o) => o.ts >= minTimeMs).sort((a, b) => a.ts - b.ts), rows };
+	}
+
+	function todayRows(ctx: ExtensionContext, force = false): UsageRow[] {
+		const now = Date.now();
+		const midnight = startOfLocalDay(new Date(now));
+		if (force || now - lastTodayScan >= 15_000) {
+			const data = readData(ctx, midnight);
+			cachedToday = data.rows;
+			cachedTodayObs = data.obs;
+			lastTodayScan = now;
+		}
+		return cachedToday.filter((r) => r.ts >= midnight);
+	}
+
+	function latestUpstream(ctx: ExtensionContext): { requested?: string; reported?: string } | undefined {
+		const branch = ctx.sessionManager.getBranch();
+		for (let i = branch.length - 1; i >= 0; --i) {
+			const e = branch[i];
+			if (e.type !== 'custom' || e.customType !== 'upstream-model') continue;
+			const d = e.data as { requested?: unknown; reported?: unknown } | undefined;
+			if (typeof d !== 'object' || d === null) continue;
+			return {
+				...(typeof d.requested === 'string' ? { requested: d.requested } : {}),
+				...(typeof d.reported === 'string' ? { reported: d.reported } : {}),
+			};
+		}
+		let best: ObsRow | undefined;
+		for (const o of cachedTodayObs) if (!best || o.ts > best.ts) best = o;
+		return best;
+	}
+
+	function buildWidgetCard(snap: { s: Totals; t: Totals; up?: { requested?: string; reported?: string } }, width: number, theme: ThemeLike): string[] {
+		const outerW = Math.max(36, width - 1);
+		const innerW = outerW - 6;
+		const b = theme.symbols.box;
+		const railFg = (s: string) => theme.fg('borderMuted', s);
+		const frameFg = (s: string) => theme.fg('border', s);
+
+		let badgePlain = '';
+		let badgeStyled = '';
+		if (snap.up) {
+			if (snap.up.reported && snap.up.requested && snap.up.reported !== snap.up.requested) {
+				badgePlain = `上游 ${snap.up.requested}→${snap.up.reported}`;
+				badgeStyled = theme.fg('warning', badgePlain);
+			} else if (snap.up.reported) {
+				badgePlain = `上游 ${snap.up.reported}`;
+				badgeStyled = theme.fg('success', badgePlain);
+			} else {
+				badgePlain = '上游 未返回';
+				badgeStyled = theme.fg('dim', badgePlain);
+			}
+		}
+
+		// Top border with custom colored badge (green/yellow upstream state).
+		let topLine: string;
+		{
+			const title = 'Token 用量';
+			const titleW = plainWidth(title);
+			const badgeW = plainWidth(badgePlain);
+			let fill = outerW - (titleW + (badgeW > 0 ? badgeW + 8 : 5));
+			if (fill < 3 && badgeW > 0) fill = outerW - (titleW + 5);
+			if (fill < 2) {
+				const t2 = truncatePlain(title, Math.max(4, outerW - 7));
+				topLine = frameFg(b.topLeft + b.horizontal + ' ') + theme.style('accent strong', t2) + frameFg(' ' + b.horizontal.repeat(Math.max(1, outerW - plainWidth(t2) - 5)) + b.topRight);
+			} else {
+				const parts = [frameFg(b.topLeft + b.horizontal + ' '), theme.style('accent strong', title), frameFg(' ' + b.horizontal.repeat(fill))];
+				if (badgeW > 0 && outerW - (titleW + badgeW + 8) >= 3) parts.push(frameFg(' '), badgeStyled, frameFg(' ' + b.horizontal));
+				parts.push(frameFg(b.topRight));
+				topLine = parts.join('');
+			}
+		}
+
+		const rowText = (label: string, v: Totals): string => {
+			const cols = [
+				fitPlain(label, 6, 'left'),
+				fitPlain(`↑ ${fmtTokens(v.input)}`, 12, 'right'),
+				fitPlain(`↓ ${fmtTokens(v.output)}`, 12, 'right'),
+				fitPlain(`缓存 ${hitRate(v)}`, 12, 'right'),
+				fitPlain(fmtCost(v.cost), 10, 'right'),
+			];
+			const gap = '  ';
+			if (innerW >= plainWidth(cols.join(gap))) {
+				return [
+					theme.style('accent strong', cols[0]),
+					cols[1],
+					cols[2],
+					padAnsi(theme.fg('muted', '缓存 ') + styleCache(theme, v), 12),
+					theme.fg('warning', cols[4]),
+				].map((c, i) => padAnsi(c, plainWidth(cols[i]))).join(gap);
+			}
+			// Narrow terminal: compact two-segment layout.
+			const compact = `${label} ↑${fmtTokens(v.input)} ↓${fmtTokens(v.output)} 缓存${hitRate(v)} ${fmtCost(v.cost)}`;
+			return theme.style('accent strong', fitPlain(label, 4)) + ' ' + fitPlain(compact.slice(compact.indexOf(' ') + 1), innerW - 5);
+		};
+
+		const bodyRow = (text: string): string => railFg(b.vertical) + '  ' + padAnsi(text, innerW) + '  ' + railFg(b.vertical);
+		const rows = [
+			topLine,
+			bodyRow(rowText('会话', snap.s)),
+			bodyRow(rowText('今日', snap.t)),
+			bottomFrameBorder('', outerW, theme),
+		];
+		return rows.map((r) => padAnsi(r, outerW));
+	}
+
+	function renderWidget(ctx: ExtensionContext, force = false): void {
+		if (!ctx.hasUI || placement === 'off') return;
+		const s = sumRows(sessionRows(ctx));
+		const t = sumRows(todayRows(ctx, force));
+		const up = latestUpstream(ctx);
+		const snap = { s, t, ...(up ? { up } : {}) };
+		const factory = (_ui: unknown, theme: unknown) => ({
+			render: (width: number) => buildWidgetCard(snap, width, theme as ThemeLike),
+		});
+		ctx.ui.setWidget(WIDGET_KEY, factory as never, { placement });
+	}
+
+	function buildReport(ctx: ExtensionContext, mode: string, daysArg?: number): ReportModel {
+		const now = new Date();
+		const todayStart = startOfLocalDay(now);
+		const groupBy = (rows: UsageRow[], keyFn: (r: UsageRow) => string) => {
+			const map = new Map<string, UsageRow[]>();
+			for (const r of rows) {
+				const k = keyFn(r);
+				const list = map.get(k);
+				if (list) list.push(r);
+				else map.set(k, [r]);
+			}
+			return map;
+		};
+		const sortModels = (rows: UsageRow[]): ModelMetric[] =>
+			[...groupBy(rows, (r) => r.model).entries()]
+				.map(([m, rs]) => ({ model: m, totals: sumRows(rs) }))
+				.sort((a, b) => b.totals.cost - a.totals.cost);
+
+		if (mode === 'today') {
+			const rows = todayRows(ctx, true);
+			const models = sortModels(rows);
+			const buckets = groupBy(rows, (r) => {
+				const d = new Date(r.ts);
+				return String(new Date(d.getFullYear(), d.getMonth(), d.getDate(), Math.floor(d.getHours() / 5) * 5).getTime());
+			});
+			const bucketRows: MetricRow[] = [...buckets.entries()]
+				.sort((a, b) => Number(a[0]) - Number(b[0]))
+				.map(([b, rs]) => {
+					const startH = new Date(Number(b)).getHours();
+					const label = `${String(startH).padStart(2, '0')}:00-${String((startH + 5) % 24).padStart(2, '0')}:00`;
+					return { label, totals: sumRows(rs) };
+				});
+			const todayTotal = sumRows(rows);
+			return {
+				kind: 'today',
+				subtitle: localDayKey(todayStart),
+				summary: [{ label: '今日合计', totals: todayTotal, highlight: true }],
+				models,
+				buckets: bucketRows,
+				totalModelCost: todayTotal.cost,
+			};
+		}
+
+		if (mode === 'upstream') {
+			const limit = daysArg && daysArg > 0 ? Math.min(Math.floor(daysArg), 200) : 15;
+			const windowStart = todayStart - 29 * 86_400_000;
+			const { obs, rows } = collectUpstream(ctx, windowStart);
+			const upSummary = buildUpstreamSummary(obs, rows);
+			const costByResp = new Map<string, number>();
+			for (const r of rows) if (r.responseId) costByResp.set(r.responseId, r.usage.cost);
+			const recent: UpstreamRecent[] = [...obs].reverse().slice(0, limit).map((o) => {
+				const cost = costByResp.get(o.responseId);
+				return {
+					ts: o.ts,
+					...(o.requested ? { requested: o.requested } : {}),
+					...(o.reported ? { reported: o.reported } : {}),
+					...(o.source ? { source: o.source } : {}),
+					...(cost !== undefined ? { cost } : {}),
+				};
+			});
+			return { kind: 'upstream', subtitle: `近 30 天 · ${limit} 条`, upSummary, recent };
+		}
+
+		if (mode === 'daily') {
+			const days = daysArg && daysArg > 0 ? Math.min(Math.floor(daysArg), 365) : 30;
+			const rows = readRows(ctx, todayStart - (days - 1) * 86_400_000);
+			const dayRows: MetricRow[] = [...groupBy(rows, (r) => localDayKey(r.ts)).entries()]
+				.sort((a, b) => b[0].localeCompare(a[0]))
+				.map(([k, rs]) => ({ label: k, totals: sumRows(rs) }));
+			return {
+				kind: 'daily',
+				subtitle: `近 ${days} 天`,
+				summary: [{ label: `近${days}天合计`, totals: sumRows(rows), highlight: true }],
+				days: dayRows,
+			};
+		}
+
+		const windowStart = todayStart - 29 * 86_400_000;
+		const { rows, obs } = readData(ctx, windowStart);
+		const summary: MetricRow[] = [
+			{ label: '今日', totals: sumRows(rows.filter((r) => r.ts >= todayStart)), highlight: true, today: true },
+			{ label: '昨日', totals: sumRows(rows.filter((r) => r.ts >= todayStart - 86_400_000 && r.ts < todayStart)) },
+			{ label: '近 7 天', totals: sumRows(rows.filter((r) => r.ts >= todayStart - 6 * 86_400_000)) },
+			{ label: '近 30 天', totals: sumRows(rows), highlight: true },
+		];
+		const sortedModels = sortModels(rows);
+		const totalModelCost = sumRows(rows).cost;
+
+		if (mode === 'model') {
+			return { kind: 'model', subtitle: '模型分析', summary, models: sortedModels, totalModelCost };
+		}
+		const dayRows: MetricRow[] = [...groupBy(rows.filter((r) => r.ts >= todayStart - 13 * 86_400_000), (r) => localDayKey(r.ts)).entries()]
+			.sort((a, b) => b[0].localeCompare(a[0]))
+			.map(([k, rs]) => ({ label: k, totals: sumRows(rs), today: k === localDayKey(todayStart) }));
+		const upstream = buildUpstreamSummary(obs, rows);
+		return { kind: 'overview', subtitle: '总览 · 近 30 天', summary, days: dayRows, models: sortedModels.slice(0, 10), totalModelCost, ...(upstream.count > 0 ? { upstream } : {}) };
+	}
+
+	pi.registerMessageRenderer('ccusage-report', (msg, _opts, theme) => ({
+		render(width: number) {
+			const d: unknown = msg.details;
+			if (isReportModel(d)) {
+				return renderCard(d, width, theme);
+			}
+			return String(msg.content ?? '').split('\n');
+		},
+	}));
+
+	pi.registerCommand('ccusage', {
+		description: 'Token/缓存/费用/上游模型报表：/ccusage [today|daily N|model|upstream N|widget above|below|off]',
+		async handler(args, ctx) {
+			const parts = args.trim().split(/\s+/).filter(Boolean);
+			const sub = parts[0]?.toLowerCase() ?? '';
+			if (sub === 'widget') {
+				const p = parts[1]?.toLowerCase();
+				if (p === 'above' || p === 'aboveeditor') placement = 'aboveEditor';
+				else if (p === 'below' || p === 'beloweditor') placement = 'belowEditor';
+				else if (p === 'off') placement = 'off';
+				if (placement === 'off') {
+					if (ctx.hasUI) ctx.ui.setWidget(WIDGET_KEY, undefined);
+					ctx.ui.notify('输入框用量条已隐藏');
+				} else {
+					renderWidget(ctx, true);
+					ctx.ui.notify(`输入框用量条：${placement === 'aboveEditor' ? '输入框上方' : '输入框下方'}`);
+				}
+				return;
+			}
+			const days = Number(parts[1]);
+			const mode = sub === 'today' || sub === '今日' ? 'today'
+				: sub === 'daily' || sub === 'day' ? 'daily'
+				: sub === 'model' ? 'model'
+				: sub === 'upstream' || sub === 'up' ? 'upstream'
+				: 'overview';
+			const report = buildReport(ctx, mode, Number.isFinite(days) ? days : undefined);
+			await pi.sendMessage({
+				customType: 'ccusage-report',
+				content: renderPlainFallback(report),
+				display: true,
+				details: report,
+			}, { triggerTurn: false });
+		},
+	});
+
+	const refresh = (ctx: ExtensionContext, force = false) => {
+		try { renderWidget(ctx, force); } catch { /* widget must never break a session event */ }
+	};
+	pi.on('session_start', (_e, ctx) => {
+		cachedToday = [];
+		lastTodayScan = 0;
+		refresh(ctx, true);
+	});
+	pi.on('session_switch', (_e, ctx) => refresh(ctx));
+	pi.on('session_clear', (_e, ctx) => refresh(ctx));
+	pi.on('session_branch', (_e, ctx) => refresh(ctx));
+	pi.on('session_tree', (_e, ctx) => refresh(ctx));
+	pi.on('turn_end', (_e, ctx) => refresh(ctx, true));
+	pi.on('message_end', (e, ctx) => {
+		if (e.message.role === 'assistant') refresh(ctx);
+	});
+}
