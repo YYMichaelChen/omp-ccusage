@@ -11,11 +11,13 @@ const commands = [
 	['daily', '最近 N 天明细（默认 30，上限 365）'],
 	['model', '近 30 天模型分析'],
 	['project', '项目费用排名 · current 仅看当前项目'],
+	['session', '当前分支会话分析与单轮费用'],
+	['sessions', '高消耗会话排名 · 默认近 30 天'],
 	['upstream', '近 30 天上游统计及最近 N 条（默认 15，上限 200）'],
 	['widget', '设置常驻卡片位置和显示模式'],
 	['help', '查看使用帮助'],
 ];
-const dayCommands = new Set(['daily', 'project']);
+const dayCommands = new Set(['daily', 'project', 'sessions']);
 const selectors = new Map<string, string[][]>([
 	['project', [['current', '当前项目近 30 天']]],
 ]);
@@ -35,6 +37,7 @@ interface UsageFields {
 }
 
 interface UsageRow {
+	turn?: number;
 	origin?: Origin;
 	requests?: number;
 	auxiliary?: boolean;
@@ -264,7 +267,7 @@ function collectEntry(data: SessionData, o: unknown, file: string): void {
 			row.auxiliary = true;
 			row.requests = results.reduce((n, r) => n + toNum(r?.requests), 0) || 1;
 			row.origin = data.origin;
-	row.entryId = entryId;
+			row.entryId = entryId;
 			data.rows.push(row);
 		}
 		if (file.endsWith('.jsonl') && details.async) {
@@ -1063,10 +1066,10 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 	let generation = 0;
 	let todayCache: { root: string; midnight: number; scanned: number; data: SessionData } | undefined;
 	let pending: { root: string; since: number; promise: Promise<SessionData> } | undefined;
-	let cursor: { file: string; index: number; id: string; data: SessionData; turn?: number; priorChildren?: Set<string> } | undefined;
+	let cursor: { file: string; index: number; id: string; data: SessionData; turn?: number; priorChildren?: Set<string>; turns: number; childTurns: Map<string, number> } | undefined;
 	const childReads = new Map<string, Promise<FileCache | undefined>>();
 
-	async function includeChildren(data: SessionData, files: Set<string>, seen?: Set<string>, roots?: Map<string, Origin>): Promise<void> {
+	async function includeChildren(data: SessionData, files: Set<string>, seen?: Set<string>, roots?: Map<string, Origin>, childTurns?: Map<string, number>): Promise<void> {
 		for (const file of files) {
 			seen?.add(file);
 			const owner = roots?.get(file) ?? data.origin;
@@ -1088,45 +1091,55 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			const child = await reading;
 			if (!child) continue;
 			for (const part of [child, child.tail]) {
-				for (const r of part.rows) data.rows.push(r);
+				const turn = childTurns?.get(file);
+				for (const r of part.rows) data.rows.push(turn ? { ...r, turn } : r);
 				for (const o of part.obs) data.obs.push(o);
 				if (part.children) for (const nested of part.children) {
 					files.add(nested);
 					if (owner) roots?.set(nested, owner);
+					if (turn) childTurns?.set(nested, turn);
 				}
 			}
 		}
 	}
 
-	async function branchData(ctx: ExtensionContext): Promise<SessionData & { turn: Totals; latest?: ObsRow }> {
+	async function branchData(ctx: ExtensionContext, analyzeTurns = false): Promise<SessionData & { turn: Totals; turns: number; latest?: ObsRow }> {
 		const file = ctx.sessionManager.getSessionFile();
 		const source = file ? path.resolve(file) : '';
 		const entries = ctx.sessionManager.getBranch();
 		// Entries are immutable. Tree changes invalidate the cursor even if lengths agree.
 		if (!cursor || cursor.file !== source || !cursor.id || entries[cursor.index - 1]?.id !== cursor.id) {
 			const origin = makeOrigin(source, ctx.sessionManager.getCwd?.() || ctx.cwd, ctx.sessionManager.getSessionId?.());
-			cursor = { file: source, index: 0, id: '', data: { rows: [], obs: [], origin } };
+			cursor = { file: source, index: 0, id: '', turns: 0, childTurns: new Map(), data: { rows: [], obs: [], origin } };
 		}
 		for (let i = cursor.index; i < entries.length; i++) {
 			if (startsTurn(entries[i])) {
+				cursor.turns++;
 				cursor.turn = cursor.data.rows.length;
 				cursor.priorChildren = cursor.data.children && new Set(cursor.data.children);
 			}
+			const before = cursor.data.rows.length;
+			const children = cursor.data.children?.size ?? 0;
 			collectEntry(cursor.data, entries[i], source);
+			if (cursor.data.rows.length > before) cursor.data.rows[before].turn = cursor.turns;
+			if (cursor.data.children && cursor.data.children.size !== children) {
+				for (const child of cursor.data.children) if (!cursor.childTurns.has(child)) cursor.childTurns.set(child, cursor.turns);
+			}
 		}
 		cursor.index = entries.length;
 		cursor.id = entries.at(-1)?.id ?? '';
-		const { data, turn, priorChildren } = cursor;
+		const { data, turn, turns, priorChildren } = cursor;
+		const childTurns = analyzeTurns ? new Map(cursor.childTurns) : undefined;
 		const latest = data.obs.at(-1);
 		const current = new Set(data.children);
 		if (priorChildren) for (const file of priorChildren) current.delete(file);
 		const extra: SessionData = { rows: [], obs: [], origin: data.origin };
 		const active = turn === undefined ? [] : data.rows.slice(turn);
 		const branch = mergeData(data, extra, 0);
-		if (current.size) await includeChildren(extra, current);
+		if (current.size) await includeChildren(extra, current, undefined, undefined, childTurns);
 		const totals = turn === undefined ? sumRows([]) : sumRows(mergeData({ rows: active, obs: [] }, extra, 0).rows);
-		if (priorChildren) await includeChildren(extra, new Set(priorChildren));
-		return { ...(extra.rows.length || extra.obs.length ? mergeData(branch, extra, 0) : branch), turn: totals, latest, origin: data.origin };
+		if (priorChildren) await includeChildren(extra, new Set(priorChildren), undefined, undefined, childTurns);
+		return { ...(extra.rows.length || extra.obs.length ? mergeData(branch, extra, 0) : branch), turn: totals, turns, latest, origin: data.origin };
 	}
 
 	function sessionsRoot(ctx: ExtensionContext): string {
@@ -1300,14 +1313,49 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		const daysArg = Number(arg);
 		const now = new Date();
 		const todayStart = startOfLocalDay(now);
-		const branch = await branchData(ctx);
+		const branch = await branchData(ctx, mode === 'session');
 		if (mode === 'turn') return { kind: 'turn', subtitle: '当前分支 · 最近一轮', summary: [{ label: '本轮', totals: branch.turn, highlight: true }] };
+		if (mode === 'session') {
+			const totals = sumRows(branch.rows);
+			const n = branch.turns;
+			const perTurn = Array.from({ length: n }, (_, i) => ({ label: '第 ' + (i + 1) + ' 轮', totals: sumRows([]) }));
+			const attributed = sumRows([]);
+			for (const r of branch.rows) if (r.turn && r.turn <= n) {
+				addUsage(perTurn[r.turn - 1].totals, r);
+				addUsage(attributed, r);
+			}
+			perTurn.sort((a, b) => b.totals.cost - a.totals.cost);
+			const avg = n ? totalCost({ ...attributed, cost: attributed.cost / n }) : '—';
+			const peak = perTurn[0];
+			const notes = [
+				`用户轮次 ${n} · 每轮请求 ${n ? (attributed.requests / n).toFixed(1) : '—'} · 每轮费用 ${avg}`,
+				`缓存读取 ${fmtTokens(totals.cacheRead)} · 写入 ${fmtTokens(totals.cacheWrite)}`,
+				'单轮峰值 ' + (peak && !attributed.unknownCosts ? peak.label + ' · ' + totalCost(peak.totals) : '—'),
+			];
+			if (totals.requests !== attributed.requests) notes.push('未归入轮次的请求 ' + (totals.requests - attributed.requests));
+			return { kind: 'analysis', subtitle: '当前会话 · 当前分支', summary: [{ label: '会话', totals }, { label: '本轮', totals: branch.turn }], notes,
+				sections: [{ title: '高消耗轮次 · 前 10', header: '轮次', rows: perTurn.slice(0, 10) }] };
+		}
 		const tomorrow = startOfLocalDay(now, 1);
 		const days = daysArg && daysArg >= 1 ? Math.min(Math.floor(daysArg), 365) : 30;
 		const since = startOfLocalDay(now, mode === 'today' ? 0 : dayCommands.has(mode) ? 1 - days : -29);
 		const disk = await readData(sessionsRoot(ctx), since);
 		if (disk.incomplete && ctx.hasUI) ctx.ui.notify('部分会话日志无法读取，统计可能不完整', 'warning');
 		const { rows, obs } = mergeData(branch, disk, since, tomorrow);
+		if (mode === 'sessions') {
+			const origins = new Map<string, Origin>();
+			const sessions = ranked(rows, r => {
+				if (r.origin) origins.set(r.origin.file, r.origin);
+				return r.origin?.file ?? '';
+			});
+			const top = sessions.slice(0, 20);
+			for (const row of top) {
+				const origin = origins.get(row.label);
+				row.label = origin ? origin.session.replace(/[\x00-\x1f\x7f]/g, '').slice(-10) + ' · ' + projectLabel(origin.project) : '未知';
+			}
+			return { kind: 'analysis', subtitle: '会话排名 · 近 ' + days + ' 天', summary: [{ label: '合计', totals: sumRows(rows) }], notes: [],
+				sections: [{ title: '高消耗会话 · 前 20 / 共 ' + sessions.length, header: '会话 · 项目', rows: top }] };
+		}
 		if (mode === 'project') {
 			const current = arg === 'current';
 			const selected = current ? rows.filter(r => r.origin?.project === branch.origin?.project || r.origin?.file === branch.origin?.file) : rows;
@@ -1426,7 +1474,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			const [name, arg, extra] = input.split(' ');
 			const sub = aliases.get(name) ?? name;
 			// Enter accepts the highlighted suggestion. A valid alias or number must submit as typed.
-			if (extra !== undefined || (arg === undefined && aliases.has(name))) return null;
+			if (extra !== undefined || (arg === undefined && (aliases.has(name) || commands.some(([cmd]) => cmd === name)))) return null;
 			let options: string[][];
 			if (arg === undefined) options = commands;
 			else if (sub === 'widget') options = widgetOptions;

@@ -290,6 +290,8 @@ test('task rollup and async transcript are each charged once to their initiating
 	fs.appendFileSync(path.join(folder, 'worker.jsonl'), lines(usage('late', 'late', 9)));
 	assert.equal((await f.run('turn')).summary[0].totals.cost, 7);
 	assert.equal((await f.run('today')).summary[0].totals.cost, 36);
+	assert.deepEqual((await f.run('session')).sections[0].rows.map(x => x.totals.cost), [29, 7]);
+	assert.deepEqual((await f.run('sessions')).sections[0].rows.map(x => x.totals.cost), [36]);
 });
 
 test('three modes persist independently from placement and read old preferences', async t => {
@@ -424,4 +426,19 @@ test('projects merge working directories across logs, distinguish duplicate name
 	assert.equal((await f.run('project current')).summary[0].totals.cost, 3);
 	fs.appendFileSync(f.file, lines(usage('new', 'new', 4)));
 	assert.equal((await f.run('project current')).summary[0].totals.cost, 7);
+});
+
+test('session analysis separates pre-prompt costs, aggregates retries and ranks parent sessions', async t => {
+	const f = fixture(t);
+	f.branch.push(usage('initial', 'x', 8), prompt('p'), usage('a', 'a', 2), usage('b', 'b', 3), prompt('q'), usage('c', 'c', 1));
+	fs.writeFileSync(f.file, lines(...f.branch));
+	fs.writeFileSync(f.file + '.jsonl', lines({ type: 'session', id: 'other' }, usage('z', 'z', 23)));
+	const r = await f.run('session');
+	assert.deepEqual(r.summary.map(x => x.totals.cost), [14, 1]);
+	assert.match(f.text(), /用户轮次 2 · 每轮请求 1.5 · 每轮费用 \$3.00/);
+	assert.match(f.plain(), /单轮峰值 第 1 轮 · \$5.00/);
+	assert.equal(f.complete('session'), undefined);
+	const rank = await f.run('sessions 7');
+	assert.deepEqual(rank.sections[0].rows.map(x => x.totals.cost), [23, 14]);
+	assert.match(f.text(), /other/);
 });

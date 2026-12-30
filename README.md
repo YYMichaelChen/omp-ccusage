@@ -90,6 +90,8 @@ omp plugin link <本地仓库路径>
 | `/ccusage daily N` | 最近 N 天明细（默认 30 天，最大 365 天） |
 | `/ccusage model` | 近 30 天模型费用与缓存命中率明细 |
 | `/ccusage project [N]` | 项目费用排名，默认近 30 天，最多 365 天；`project current` 仅看当前项目近 30 天 |
+| `/ccusage session` | 当前分支的总量、轮数、每轮平均请求与费用、缓存读写、单轮峰值及高消耗轮次。轮均不含首次用户提示之前的请求 |
+| `/ccusage sessions [N]` | 近 N 天费用最高的 20 个会话（默认 30，最多 365），显示会话 ID 尾部与项目；合计包含所有会话 |
 | `/ccusage upstream [N]` | 上游模型捕获专页：一致率、映射分布、最近 N 条记录（默认 15，最大 200）；缩写 `/ccusage up` |
 | `/ccusage widget above` | 在输入框上方显示常驻用量卡片（默认） |
 | `/ccusage widget below` | 把常驻用量卡片移到输入框下方 |
