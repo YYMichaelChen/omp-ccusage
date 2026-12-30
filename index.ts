@@ -349,6 +349,7 @@ function dailyTotals(rows: UsageRow[], now: Date, days: number): MetricRow[] {
 const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
 
 function cpWidth(cp: number): number {
+	if (cp === 0x200d || cp === 0xfe0f || (cp >= 0x300 && cp <= 0x36f)) return 0;
 	if (cp >= 0x2e80 || (cp >= 0x1100 && cp <= 0x115f)) return 2;
 	return 1;
 }
@@ -723,7 +724,12 @@ function bottomFrameBorder(hint: string, outerW: number, theme: ThemeLike): stri
 }
 
 function renderCard(model: ReportModel, width: number, theme: ThemeLike): string[] {
-	const outerW = Math.max(30, Math.min(width - 1, 108));
+	if (width <= 0) return [];
+	if (width < 31) {
+		const lines = [model.subtitle, ...renderPlainFallback(model).split('\n')];
+		return lines.flatMap(line => wrapPlain(line, width));
+	}
+	const outerW = Math.min(width - 1, 108);
 	const innerW = outerW - 6; // 2-space padding on each side inside the frame
 	const b = theme.symbols.box;
 	const railFg = (s: string) => theme.fg('border', s);
@@ -1047,7 +1053,8 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 	}
 
 	function buildWidgetCard(snap: { turn: Totals; s: Totals; t: Totals; up?: ObsRow }, width: number, theme: ThemeLike): string[] {
-		const outerW = Math.max(36, width - 1);
+		if (width <= 0) return [];
+		const outerW = width - 1;
 		const innerW = outerW - 6;
 		const b = theme.symbols.box;
 		const railFg = (s: string) => theme.fg('borderMuted', s);
@@ -1068,69 +1075,65 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			}
 		}
 
+		const detailed = widgetMode === 'detailed';
+		const metrics: [string, Totals][] = [['会话', snap.s], ['今日', snap.t]];
+		if (detailed || widgetMode === 'compact') metrics.unshift(['本轮', snap.turn]);
 		if (widgetMode === 'compact') {
-			const parts = [`本轮 ${totalCost(snap.turn)}`, `会话 ${totalCost(snap.s)}`, `今日 ${totalCost(snap.t)}`,
-				'缓存 ' + styleCache(theme, snap.s), badgeStyled];
+			const parts = metrics.map(([label, v]) => label + ' ' + totalCost(v));
+			const gap = theme.fg('dim', ' │ ');
+			const join = plainWidth(parts.join(gap)) <= width ? gap : ' ';
 			let line = '';
-			for (const part of parts) {
+			for (const part of [...parts, '缓存 ' + styleCache(theme, snap.s), badgeStyled]) {
 				if (!part) continue;
-				const next = line ? line + theme.fg('dim', ' │ ') + part : part;
+				const next = line ? line + join + part : part;
 				if (plainWidth(next) <= width) line = next;
 			}
 			return [line || truncatePlain(parts[0], width)];
 		}
 
-		// Top border with custom colored badge (green/yellow upstream state).
-		let topLine: string;
-		{
-			const title = 'Token 用量';
-			const titleW = plainWidth(title);
-			const badgeW = plainWidth(badgePlain);
-			let fill = outerW - (titleW + (badgeW > 0 ? badgeW + 8 : 5));
-			if (fill < 3 && badgeW > 0) fill = outerW - (titleW + 5);
-			if (fill < 2) {
-				const t2 = truncatePlain(title, Math.max(4, outerW - 7));
-				topLine = frameFg(b.topLeft + b.horizontal + ' ') + theme.style('accent strong', t2) + frameFg(' ' + b.horizontal.repeat(Math.max(1, outerW - plainWidth(t2) - 5)) + b.topRight);
-			} else {
-				const parts = [frameFg(b.topLeft + b.horizontal + ' '), theme.style('accent strong', title), frameFg(' ' + b.horizontal.repeat(fill))];
-				if (badgeW > 0 && outerW - (titleW + badgeW + 8) >= 3) parts.push(frameFg(' '), badgeStyled, frameFg(' ' + b.horizontal));
-				parts.push(frameFg(b.topRight));
-				topLine = parts.join('');
-			}
+		const costs = metrics.map(([, v]) => totalCost(v));
+		const costWidth = maxCellWidth(costs, 1);
+		if (innerW < 5 + costWidth) {
+			return metrics.map(([label], i) => {
+				const cost = costs[i];
+				if (plainWidth(cost) > width) return truncatePlain(label, width);
+				return fitPlain(label, width - plainWidth(cost)) + cost;
+			});
 		}
+		const title = 'Token 用量';
+		const available = outerW - plainWidth(title) - 10;
+		if (plainWidth(badgePlain) > available) {
+			const mismatch = snap.up?.requested && snap.up.reported && snap.up.requested !== snap.up.reported;
+			badgePlain = mismatch ? '上游不一致' : '';
+			badgeStyled = theme.fg('warning', badgePlain);
+		}
+		const showBadge = badgePlain && plainWidth(badgePlain) <= available;
+		const fill = outerW - plainWidth(title) - (showBadge ? plainWidth(badgePlain) + 8 : 5);
+		const topLine = fill >= 1 ? frameFg(b.topLeft + b.horizontal + ' ') + theme.style('accent strong', title)
+			+ frameFg(' ' + b.horizontal.repeat(fill)) + (showBadge ? ' ' + badgeStyled + frameFg(' ' + b.horizontal) : '') + frameFg(b.topRight)
+			: topFrameBorder(title, '', outerW, theme);
 
-		const rowText = (label: string, v: Totals): string => {
-			const cols = [
-				fitPlain(label, 6, 'left'),
-				...(widgetMode === 'detailed' ? [fitPlain(v.requests + ' 请求', 10, 'right')] : []),
-				fitPlain(`↑ ${fmtTokens(v.input)}`, 12, 'right'),
-				fitPlain(`↓ ${fmtTokens(v.output)}`, 12, 'right'),
-				fitPlain(`缓存 ${hitRate(v)}`, 12, 'right'),
-				fitPlain(totalCost(v), 10, 'right'),
-			];
-			const gap = '  ';
-			if (innerW >= plainWidth(cols.join(gap))) {
-				return [
-					theme.style('accent strong', cols[0]),
-					...cols.slice(1, -2),
-					padAnsi(theme.fg('muted', '缓存 ') + styleCache(theme, v), 12),
-					theme.fg('warning', cols[cols.length - 1]),
-				].map((c, i) => padAnsi(c, plainWidth(cols[i]))).join(gap);
-			}
-			// Narrow terminal: compact two-segment layout.
-			const compact = `${label} ↑${fmtTokens(v.input)} ↓${fmtTokens(v.output)} 缓存${hitRate(v)} ${totalCost(v)}`;
-			return theme.style('accent strong', fitPlain(label, 4)) + ' ' + fitPlain(compact.slice(compact.indexOf(' ') + 1), innerW - 5);
-		};
-
-		const bodyRow = (text: string): string => railFg(b.vertical) + '  ' + padAnsi(text, innerW) + '  ' + railFg(b.vertical);
-		const rows = [
-			topLine,
-			...(widgetMode === 'detailed' ? [bodyRow(rowText('本轮', snap.turn))] : []),
-			bodyRow(rowText('会话', snap.s)),
-			bodyRow(rowText('今日', snap.t)),
-			bottomFrameBorder('', outerW, theme),
-		];
-		return rows.map((r) => padAnsi(r, outerW));
+		// Select whole columns for all rows together. Never clip a currency value to fit a token column.
+		const columns = [
+			...(detailed ? [{ rank: 1, values: metrics.map(([, v]) => v.requests + ' 请求') }] : []),
+			{ rank: 3, values: metrics.map(([, v]) => '↑ ' + fmtTokens(v.input)) },
+			{ rank: 4, values: metrics.map(([, v]) => '↓ ' + fmtTokens(v.output)) },
+			{ rank: 2, values: metrics.map(([, v]) => theme.fg('muted', '缓存 ') + styleCache(theme, v)) },
+			{ rank: 0, values: costs },
+		].map(col => ({ ...col, width: maxCellWidth(col.values, 1) }));
+		let remaining = innerW - 4;
+		for (const col of [...columns].sort((a, b) => a.rank - b.rank)) {
+			if (remaining > col.width) remaining -= col.width + 1;
+			else col.width = 0;
+		}
+		const visible = columns.filter(col => col.width);
+		const gap = ' '.repeat(1 + Math.floor(remaining / visible.length));
+		const rows = metrics.map(([label], i) => {
+			const cells = visible.map(col => padLeftAnsi(col.values[i], col.width));
+			const text = theme.style('accent strong', label) + gap + cells.join(gap);
+			return railFg(b.vertical) + '  ' + padAnsi(text, innerW) + '  ' + railFg(b.vertical);
+		});
+		return [topLine, ...rows, bottomFrameBorder('', outerW, theme)];
 	}
 
 	async function renderWidget(ctx: ExtensionContext, force = false): Promise<void> {

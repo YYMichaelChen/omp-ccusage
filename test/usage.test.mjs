@@ -52,7 +52,7 @@ function fixture(t) {
 		widget: (width = 96) => card?.render(width).join('\n'),
 		placement: () => placement,
 		async run(args = '') { message = undefined; await command.handler(args, ctx); return message?.details; },
-		text: () => renderer(message, {}, theme).render(96).join('\n'),
+		text: (width = 96) => renderer(message, {}, theme).render(width).join('\n'),
 		plain: () => message.content,
 	};
 }
@@ -313,4 +313,29 @@ test('three modes persist independently from placement and read old preferences'
 	assert.match(f.widget(), /本轮 \$2.00.*会话 \$7.00.*今日 \$7.00.*缓存 90.0%.*上游 model/);
 	await f.run('widget standard');
 	assert.equal(f.widget().split('\n').length, 4);
+});
+
+test('narrow cards keep amounts intact and reports respect terminal width', async t => {
+	const f = fixture(t);
+	f.branch.push(prompt('u'), usage('a', 'one', 12345.67), upstream('one', '超长模型'.repeat(20)));
+	const widths = [1, 6, 12, 16, 18, 20, 23, 25, 30, 31, 33, 36, 48, 60, 80, 132];
+	function fits(text, width) {
+		for (const line of text.split('\n')) {
+			const cells = [...line].reduce((n, c) => n + (/\p{Script=Han}/u.test(c) ? 2 : 1), 0);
+			assert.ok(cells <= width, width + ': ' + line);
+		}
+	}
+	for (const mode of ['standard', 'compact', 'detailed']) {
+		await f.run('widget ' + mode);
+		for (const width of widths) {
+			const rendered = f.widget(width);
+			fits(rendered, width);
+			if (width >= 16) assert.match(rendered, /\$12345\.67/);
+		}
+	}
+	assert.match(f.widget(36), /上游不一致/);
+	for (const cmd of ['', 'daily 3', 'turn', 'today', 'model', 'up']) {
+		await f.run(cmd);
+		for (const width of widths) fits(f.text(width), width);
+	}
 });
