@@ -409,3 +409,19 @@ test('orphan, unknown and missing upstream names never create mismatches or infl
 	assert.deepEqual([s.unidentified, s.mismatch, s.missing], [1, 0, 1]);
 	assert.match(f.text(35), /一致率 —/);
 });
+
+test('projects merge working directories across logs, distinguish duplicate names and include pending usage', async t => {
+	const f = fixture(t);
+	f.ctx.cwd = 'E:/A/Demo';
+	const header = cwd => ({ type: 'session', cwd });
+	fs.writeFileSync(f.file, lines(header('e:/a/demo'), usage('a', 'r', 2)));
+	fs.writeFileSync(f.file + '.jsonl', lines(header('E:/B/demo'), usage('a', 's', 5)));
+	f.branch.push(usage('a', 'r', 2), usage('b', 't', 1));
+	const result = await f.run('project 7');
+	assert.deepEqual(result.sections[0].rows.map(r => r.totals.cost), [5, 3]);
+	assert.match(f.text(), /项目排名/);
+	assert.deepEqual(f.complete('project c'), ['project current']);
+	assert.equal((await f.run('project current')).summary[0].totals.cost, 3);
+	fs.appendFileSync(f.file, lines(usage('new', 'new', 4)));
+	assert.equal((await f.run('project current')).summary[0].totals.cost, 7);
+});
