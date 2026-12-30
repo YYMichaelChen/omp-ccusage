@@ -153,3 +153,54 @@ test('switching to a branch without captures hides the badge but keeps global hi
 	await f.event('session_clear');
 	assert.doesNotMatch(f.widget(), /上游/);
 });
+
+test('append across UTF-8 and chunk boundaries, unfinished line and final newline', async t => {
+	const f = fixture(t);
+	const first = usage('a', '1', 1);
+	first.message.content = '大'.repeat(100000);
+	fs.writeFileSync(f.file, lines(first) + 'not JSON\r\n');
+	assert.equal((await f.run('today')).summary[0].totals.cost, 1);
+	const second = usage('b', '2', 2);
+	second.message.model = '模型';
+	const bytes = Buffer.from(JSON.stringify(second));
+	const cut = bytes.indexOf('模') + 1;
+	fs.appendFileSync(f.file, bytes.subarray(0, cut));
+	assert.equal((await f.run('today')).summary[0].totals.cost, 1);
+	fs.appendFileSync(f.file, bytes.subarray(cut));
+	assert.equal((await f.run('today')).models[0].model, '模型');
+	fs.appendFileSync(f.file, '\r\n' + lines(usage('c', '3', 3)));
+	assert.equal((await f.run('today')).summary[0].totals.cost, 6);
+	assert.equal((await f.run('daily 7')).summary[0].totals.requests, 3);
+});
+
+test('truncate, larger rewrite, replacement and deletion evict stale usage', async t => {
+	const f = fixture(t);
+	fs.writeFileSync(f.file, lines(usage('a', '1', 1), usage('b', '2', 2)));
+	assert.equal((await f.run()).summary[0].totals.cost, 3);
+	fs.writeFileSync(f.file, lines(usage('c', '3', 4)));
+	assert.equal((await f.run()).summary[0].totals.cost, 4);
+	fs.writeFileSync(f.file, lines(usage('d', '4', 5), usage('e', '5', 6)));
+	assert.equal((await f.run()).summary[0].totals.cost, 11);
+	fs.renameSync(f.file, f.file + '.old');
+	fs.writeFileSync(f.file, lines(usage('f', '6', 7)));
+	assert.equal((await f.run()).summary[0].totals.cost, 7);
+	fs.unlinkSync(f.file);
+	assert.equal((await f.run()).summary[0].totals.requests, 0);
+});
+
+test('a stale async scan cannot overwrite a branch change or a hidden card', async t => {
+	const f = fixture(t);
+	fs.writeFileSync(f.file, lines(usage('disk', 'r', 1)));
+	f.branch.push(usage('branch', 'a', 2));
+	const start = f.event('session_start');
+	f.branch[0] = usage('new', 'b', 3);
+	await Promise.all([start, f.event('session_tree')]);
+	assert.match(f.widget(), /会话.*\$3\.00[\s\S]*今日.*\$4\.00/);
+	f.branch.push(usage('last', 'c', 5));
+	await f.event('message_end', { message: { role: 'assistant' } });
+	assert.match(f.widget(), /会话.*\$8\.00[\s\S]*今日.*\$9\.00/);
+	const switching = f.event('session_switch');
+	await f.run('widget off');
+	await switching;
+	assert.equal(f.widget(), undefined);
+});

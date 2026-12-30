@@ -153,7 +153,7 @@ function toObsRow(ts: number, data: unknown): ObsRow | undefined {
 	};
 }
 
-interface SessionData { rows: UsageRow[]; obs: ObsRow[] }
+interface SessionData { rows: UsageRow[]; obs: ObsRow[]; incomplete?: boolean }
 
 function collectEntry(data: SessionData, o: unknown, file: string): void {
 	if (!o || typeof o !== 'object' || !('type' in o)) return;
@@ -788,12 +788,65 @@ function renderPlainFallback(model: ReportModel): string {
 	return lines.join('\n');
 }
 
-function branchData(ctx: ExtensionContext): SessionData {
-	const file = ctx.sessionManager.getSessionFile();
-	const source = file ? path.resolve(file) : '';
-	const data: SessionData = { rows: [], obs: [] };
-	for (const entry of ctx.sessionManager.getBranch()) collectEntry(data, entry, source);
-	return mergeData(data, { rows: [], obs: [] }, 0);
+interface FileCache extends SessionData {
+	stat: fs.Stats;
+	offset: number;
+	anchor: Buffer;
+	// A valid final record without a newline is visible but not committed yet.
+	tail: SessionData;
+}
+
+async function updateFile(file: string, previous: FileCache | undefined, buffer: Buffer): Promise<FileCache> {
+	const handle = await fs.promises.open(file, 'r');
+	try {
+		const stat = await handle.stat();
+		let base = previous;
+		if (base && (stat.dev !== base.stat.dev || stat.ino !== base.stat.ino || stat.birthtimeMs !== base.stat.birthtimeMs || stat.size <= base.stat.size)) base = undefined;
+		// Rewrites can grow the same file. Verify the boundary before reusing its prefix.
+		if (base && base.anchor.length) {
+			const len = base.anchor.length;
+			const { bytesRead } = await handle.read(buffer, 0, len, base.offset - len);
+			if (bytesRead !== len || !base.anchor.equals(buffer.subarray(0, len))) base = undefined;
+		}
+		let offset = base?.offset ?? 0;
+		let pos = offset;
+		let anchor = base?.anchor ?? Buffer.alloc(0);
+		const added: SessionData = { rows: [], obs: [] };
+		const tail: SessionData = { rows: [], obs: [] };
+		const parts: Buffer[] = [];
+		while (pos < stat.size) {
+			const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, stat.size - pos), pos);
+			if (!bytesRead) throw new Error('Session truncated while reading');
+			const chunk = buffer.subarray(0, bytesRead);
+			let start = 0;
+			for (let end = chunk.indexOf(10); end !== -1; end = chunk.indexOf(10, start)) {
+				let line: string;
+				if (parts.length) {
+					parts.push(chunk.subarray(start, end));
+					line = Buffer.concat(parts).toString('utf8');
+					parts.length = 0;
+				} else line = chunk.toString('utf8', start, end);
+				parseSessionLine(added, line, file);
+				start = end + 1;
+			}
+			if (start) {
+				offset = pos + start;
+				anchor = Buffer.from(chunk.subarray(Math.max(0, start - 128), start));
+			}
+			if (start < bytesRead) parts.push(Buffer.from(chunk.subarray(start)));
+			pos += bytesRead;
+		}
+		if (parts.length) parseSessionLine(tail, Buffer.concat(parts).toString('utf8'), file);
+		// Publish only after the entire read succeeds, never a partial append.
+		const data = base ?? added;
+		if (base) {
+			for (const r of added.rows) base.rows.push(r);
+			for (const o of added.obs) base.obs.push(o);
+		}
+		return { rows: data.rows, obs: data.obs, stat, offset, anchor, tail };
+	} finally {
+		await handle.close();
+	}
 }
 
 function isReportModel(v: unknown): v is ReportModel {
@@ -809,10 +862,26 @@ function isReportModel(v: unknown): v is ReportModel {
 }
 
 export default function ccusageMeter(pi: ExtensionAPI) {
-	const cache = new Map<string, { mtimeMs: number; size: number; rows: UsageRow[]; obs: ObsRow[] }>();
+	const cache = new Map<string, FileCache>();
 	let placement: Placement = 'aboveEditor';
-	let lastTodayScan = 0;
-	let cachedToday: SessionData = { rows: [], obs: [] };
+	let generation = 0;
+	let todayCache: { root: string; midnight: number; scanned: number; data: SessionData } | undefined;
+	let pending: { root: string; since: number; promise: Promise<SessionData> } | undefined;
+	let cursor: { file: string; index: number; id: string; data: SessionData } | undefined;
+
+	function branchData(ctx: ExtensionContext): SessionData {
+		const file = ctx.sessionManager.getSessionFile();
+		const source = file ? path.resolve(file) : '';
+		const entries = ctx.sessionManager.getBranch();
+		// Entries are immutable. Tree changes invalidate the cursor even if lengths agree.
+		if (!cursor || cursor.file !== source || !cursor.id || entries[cursor.index - 1]?.id !== cursor.id) {
+			cursor = { file: source, index: 0, id: '', data: { rows: [], obs: [] } };
+		}
+		for (let i = cursor.index; i < entries.length; i++) collectEntry(cursor.data, entries[i], source);
+		cursor.index = entries.length;
+		cursor.id = entries.at(-1)?.id ?? '';
+		return mergeData(cursor.data, { rows: [], obs: [] }, 0);
+	}
 
 	function sessionsRoot(ctx: ExtensionContext): string {
 		const f = ctx.sessionManager.getSessionFile();
@@ -820,57 +889,55 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		return path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.omp', 'agent'), 'sessions');
 	}
 
-	function readData(ctx: ExtensionContext, minTimeMs: number): { rows: UsageRow[]; obs: ObsRow[] } {
-		const root = sessionsRoot(ctx);
-		let dirs: string[];
-		try {
-			dirs = fs.readdirSync(root).filter((d) => {
-				try { return fs.statSync(path.join(root, d)).isDirectory(); } catch { return false; }
-			});
-		} catch {
-			return { rows: [], obs: [] };
+	async function scan(root: string, since: number): Promise<SessionData> {
+		const data: SessionData = { rows: [], obs: [] };
+		const seen = new Set<string>();
+		let buffer: Buffer | undefined;
+		let dirs: fs.Dirent[];
+		try { dirs = await fs.promises.readdir(root, { withFileTypes: true }); }
+		catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== 'ENOENT') data.incomplete = true;
+			cache.clear();
+			return data;
 		}
-		const all: UsageRow[] = [];
-		const allObs: ObsRow[] = [];
 		for (const dir of dirs) {
-			const dirPath = path.join(root, dir);
+			if (!dir.isDirectory()) continue;
+			const folder = path.join(root, dir.name);
 			let files: string[];
-			try { files = fs.readdirSync(dirPath).filter((f) => f.endsWith('.jsonl')); } catch { continue; }
-			for (const f of files) {
-				const fp = path.join(dirPath, f);
-				let st: fs.Stats;
-				try { st = fs.statSync(fp); } catch { continue; }
-				const hit = cache.get(fp);
-				if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
-					for (const r of hit.rows) if (r.ts >= minTimeMs) all.push(r);
-					for (const o of hit.obs) if (o.ts >= minTimeMs) allObs.push(o);
-					continue;
-				}
-				// A file last written before the window start cannot contain newer entries;
-				// do not cache an empty result, or wider windows would miss this file later.
-				if (st.mtimeMs < minTimeMs) continue;
-				const rows: UsageRow[] = [];
-				const obs: ObsRow[] = [];
+			try { files = await fs.promises.readdir(folder); }
+			catch { data.incomplete = true; continue; }
+			for (const name of files) {
+				if (!name.endsWith('.jsonl')) continue;
+				const file = path.join(folder, name);
+				let hit = cache.get(file);
 				try {
-					const data = { rows, obs };
-					for (const line of fs.readFileSync(fp, 'utf8').split('\n')) parseSessionLine(data, line, fp);
-				} catch { continue; }
-				cache.set(fp, { mtimeMs: st.mtimeMs, size: st.size, rows, obs });
-				for (const r of rows) if (r.ts >= minTimeMs) all.push(r);
-				for (const o of obs) if (o.ts >= minTimeMs) allObs.push(o);
+					const st = await fs.promises.stat(file);
+					if (!st.isFile()) continue;
+					seen.add(file);
+					if (st.mtimeMs < since) continue;
+					if (!hit || hit.stat.mtimeMs !== st.mtimeMs || hit.stat.ctimeMs !== st.ctimeMs || hit.stat.size !== st.size || hit.stat.ino !== st.ino) {
+						hit = await updateFile(file, hit, buffer ??= Buffer.allocUnsafe(256 * 1024));
+						cache.set(file, hit);
+					}
+				} catch { data.incomplete = true; continue; }
+				for (const records of [hit, hit.tail]) {
+					for (const r of records.rows) if (r.ts >= since) data.rows.push(r);
+					for (const o of records.obs) if (o.ts >= since) data.obs.push(o);
+				}
 			}
 		}
-		return { rows: all, obs: allObs };
+		for (const file of cache.keys()) if (!seen.has(file)) cache.delete(file);
+		return data;
 	}
 
-	function todayRows(ctx: ExtensionContext, branch: SessionData, force = false): UsageRow[] {
-		const now = Date.now();
-		const midnight = startOfLocalDay(new Date(now));
-		if (force || now - lastTodayScan >= 15_000) {
-			cachedToday = readData(ctx, midnight);
-			lastTodayScan = now;
-		}
-		return mergeData(branch, cachedToday, midnight, startOfLocalDay(new Date(now), 1)).rows;
+	function readData(root: string, since: number): Promise<SessionData> {
+		if (pending?.root === root && pending.since <= since) return pending.promise;
+		// Serialize different windows so only one scan mutates file offsets at a time.
+		const promise = (pending?.promise ?? Promise.resolve()).then(() => scan(root, since)).finally(() => {
+			if (pending?.promise === promise) pending = undefined;
+		});
+		pending = { root, since, promise };
+		return promise;
 	}
 
 	function buildWidgetCard(snap: { s: Totals; t: Totals; up?: ObsRow }, width: number, theme: ThemeLike): string[] {
@@ -947,11 +1014,20 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		return rows.map((r) => padAnsi(r, outerW));
 	}
 
-	function renderWidget(ctx: ExtensionContext, force = false): void {
+	async function renderWidget(ctx: ExtensionContext, force = false): Promise<void> {
+		const ticket = ++generation;
 		if (!ctx.hasUI || placement === 'off') return;
+		const root = sessionsRoot(ctx);
+		const now = new Date();
+		const midnight = startOfLocalDay(now);
+		if (force || !todayCache || todayCache.root !== root || todayCache.midnight !== midnight || now.getTime() - todayCache.scanned >= 15_000) {
+			const data = await readData(root, midnight);
+			if (generation !== ticket) return;
+			todayCache = { root, midnight, scanned: now.getTime(), data };
+		}
 		const branch = branchData(ctx);
 		const s = sumRows(branch.rows);
-		const t = sumRows(todayRows(ctx, branch, force));
+		const t = sumRows(mergeData(branch, todayCache.data, midnight, startOfLocalDay(now, 1)).rows);
 		const up = branch.obs.at(-1);
 		const snap = { s, t, ...(up ? { up } : {}) };
 		const factory = (_ui: unknown, theme: unknown) => ({
@@ -960,12 +1036,16 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		ctx.ui.setWidget(WIDGET_KEY, factory as never, { placement });
 	}
 
-	function buildReport(ctx: ExtensionContext, mode: string, daysArg?: number): ReportModel {
+	async function buildReport(ctx: ExtensionContext, mode: string, daysArg?: number): Promise<ReportModel> {
 		const now = new Date();
 		const todayStart = startOfLocalDay(now);
 		const branch = branchData(ctx);
 		const tomorrow = startOfLocalDay(now, 1);
-		const collect = (since: number) => mergeData(branch, readData(ctx, since), since, tomorrow);
+		const days = daysArg && daysArg >= 1 ? Math.min(Math.floor(daysArg), 365) : 30;
+		const since = startOfLocalDay(now, mode === 'today' ? 0 : mode === 'daily' ? 1 - days : -29);
+		const disk = await readData(sessionsRoot(ctx), since);
+		if (disk.incomplete && ctx.hasUI) ctx.ui.notify('部分会话日志无法读取，统计可能不完整', 'warning');
+		const { rows, obs } = mergeData(branch, disk, since, tomorrow);
 		const groupBy = (rows: UsageRow[], keyFn: (r: UsageRow) => string) => {
 			const map = new Map<string, UsageRow[]>();
 			for (const r of rows) {
@@ -982,7 +1062,6 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				.sort((a, b) => b.totals.cost - a.totals.cost);
 
 		if (mode === 'today') {
-			const { rows } = collect(todayStart);
 			const models = sortModels(rows);
 			const buckets = groupBy(rows, (r) => String(Math.floor(new Date(r.ts).getHours() / 5) * 5));
 			const bucketRows: MetricRow[] = [...buckets.entries()]
@@ -1005,8 +1084,6 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 
 		if (mode === 'upstream') {
 			const limit = daysArg && daysArg > 0 ? Math.min(Math.floor(daysArg), 200) : 15;
-			const windowStart = startOfLocalDay(now, -29);
-			const { obs, rows } = collect(windowStart);
 			obs.sort((a, b) => b.ts - a.ts);
 			const upSummary = buildUpstreamSummary(obs, rows);
 			const costByResp = new Map<string, number>();
@@ -1025,8 +1102,6 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		}
 
 		if (mode === 'daily') {
-			const days = daysArg && daysArg >= 1 ? Math.min(Math.floor(daysArg), 365) : 30;
-			const { rows } = collect(startOfLocalDay(now, 1 - days));
 			const dayRows = dailyTotals(rows, now, days);
 			return {
 				kind: 'daily',
@@ -1036,8 +1111,6 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			};
 		}
 
-		const windowStart = startOfLocalDay(now, -29);
-		const { rows, obs } = collect(windowStart);
 		const yesterday = startOfLocalDay(now, -1);
 		const week = startOfLocalDay(now, -6);
 		const summary: MetricRow[] = [
@@ -1078,10 +1151,11 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				else if (p === 'below' || p === 'beloweditor') placement = 'belowEditor';
 				else if (p === 'off') placement = 'off';
 				if (placement === 'off') {
+					generation++;
 					if (ctx.hasUI) ctx.ui.setWidget(WIDGET_KEY, undefined);
 					ctx.ui.notify('输入框用量条已隐藏');
 				} else {
-					renderWidget(ctx, true);
+					await renderWidget(ctx, true);
 					ctx.ui.notify(`输入框用量条：${placement === 'aboveEditor' ? '输入框上方' : '输入框下方'}`);
 				}
 				return;
@@ -1092,7 +1166,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				: sub === 'model' ? 'model'
 				: sub === 'upstream' || sub === 'up' ? 'upstream'
 				: 'overview';
-			const report = buildReport(ctx, mode, Number.isFinite(days) ? days : undefined);
+			const report = await buildReport(ctx, mode, Number.isFinite(days) ? days : undefined);
 			await pi.sendMessage({
 				customType: 'ccusage-report',
 				content: renderPlainFallback(report),
@@ -1102,20 +1176,21 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		},
 	});
 
-	const refresh = (ctx: ExtensionContext, force = false) => {
-		try { renderWidget(ctx, force); } catch { /* widget must never break a session event */ }
+	const refresh = async (ctx: ExtensionContext, force = false) => {
+		try { await renderWidget(ctx, force); } catch { /* widget must never break a session event */ }
 	};
-	pi.on('session_start', (_e, ctx) => {
-		cachedToday = { rows: [], obs: [] };
-		lastTodayScan = 0;
-		refresh(ctx, true);
-	});
-	pi.on('session_switch', (_e, ctx) => refresh(ctx));
-	pi.on('session_clear', (_e, ctx) => refresh(ctx));
-	pi.on('session_branch', (_e, ctx) => refresh(ctx));
-	pi.on('session_tree', (_e, ctx) => refresh(ctx));
-	pi.on('turn_end', (_e, ctx) => refresh(ctx, true));
+	const resetBranch = (_e: unknown, ctx: ExtensionContext) => {
+		cursor = undefined;
+		return refresh(ctx, true);
+	};
+	pi.on('session_start', resetBranch);
+	pi.on('session_switch', resetBranch);
+	pi.on('session_clear', resetBranch);
+	pi.on('session_branch', resetBranch);
+	pi.on('session_tree', resetBranch);
+	pi.on('session_shutdown', () => { generation++; cursor = undefined; todayCache = undefined; });
+	pi.on('turn_end', (_e, ctx) => refresh(ctx));
 	pi.on('message_end', (e, ctx) => {
-		if (e.message.role === 'assistant') refresh(ctx);
+		if (e.message.role === 'assistant') return refresh(ctx);
 	});
 }
