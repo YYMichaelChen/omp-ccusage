@@ -106,6 +106,7 @@ interface ThemeLike {
 }
 
 type Placement = 'aboveEditor' | 'belowEditor' | 'off';
+type WidgetMode = 'compact' | 'standard' | 'detailed';
 type ColAlign = 'left' | 'right';
 
 interface ColSpec {
@@ -910,12 +911,14 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		: process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.omp', 'agent');
 	const preferences = path.join(agentDir, 'ccusage.json');
 	let placement: Placement = 'aboveEditor';
+	let widgetMode: WidgetMode = 'standard';
 	let preferenceWarning = false;
 	try {
 		const saved: unknown = JSON.parse(fs.readFileSync(preferences, 'utf8'));
 		if (saved && typeof saved === 'object' && 'placement' in saved &&
 			(saved.placement === 'aboveEditor' || saved.placement === 'belowEditor' || saved.placement === 'off')) {
 			placement = saved.placement;
+			if ('mode' in saved && (saved.mode === 'compact' || saved.mode === 'standard' || saved.mode === 'detailed')) widgetMode = saved.mode;
 		} else preferenceWarning = true;
 	} catch (error) {
 		preferenceWarning = (error as NodeJS.ErrnoException).code !== 'ENOENT';
@@ -1043,7 +1046,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		return promise;
 	}
 
-	function buildWidgetCard(snap: { s: Totals; t: Totals; up?: ObsRow }, width: number, theme: ThemeLike): string[] {
+	function buildWidgetCard(snap: { turn: Totals; s: Totals; t: Totals; up?: ObsRow }, width: number, theme: ThemeLike): string[] {
 		const outerW = Math.max(36, width - 1);
 		const innerW = outerW - 6;
 		const b = theme.symbols.box;
@@ -1063,6 +1066,18 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				badgePlain = '上游 未返回';
 				badgeStyled = theme.fg('dim', badgePlain);
 			}
+		}
+
+		if (widgetMode === 'compact') {
+			const parts = [`本轮 ${totalCost(snap.turn)}`, `会话 ${totalCost(snap.s)}`, `今日 ${totalCost(snap.t)}`,
+				'缓存 ' + styleCache(theme, snap.s), badgeStyled];
+			let line = '';
+			for (const part of parts) {
+				if (!part) continue;
+				const next = line ? line + theme.fg('dim', ' │ ') + part : part;
+				if (plainWidth(next) <= width) line = next;
+			}
+			return [line || truncatePlain(parts[0], width)];
 		}
 
 		// Top border with custom colored badge (green/yellow upstream state).
@@ -1087,6 +1102,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		const rowText = (label: string, v: Totals): string => {
 			const cols = [
 				fitPlain(label, 6, 'left'),
+				...(widgetMode === 'detailed' ? [fitPlain(v.requests + ' 请求', 10, 'right')] : []),
 				fitPlain(`↑ ${fmtTokens(v.input)}`, 12, 'right'),
 				fitPlain(`↓ ${fmtTokens(v.output)}`, 12, 'right'),
 				fitPlain(`缓存 ${hitRate(v)}`, 12, 'right'),
@@ -1096,10 +1112,9 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			if (innerW >= plainWidth(cols.join(gap))) {
 				return [
 					theme.style('accent strong', cols[0]),
-					cols[1],
-					cols[2],
+					...cols.slice(1, -2),
 					padAnsi(theme.fg('muted', '缓存 ') + styleCache(theme, v), 12),
-					theme.fg('warning', cols[4]),
+					theme.fg('warning', cols[cols.length - 1]),
 				].map((c, i) => padAnsi(c, plainWidth(cols[i]))).join(gap);
 			}
 			// Narrow terminal: compact two-segment layout.
@@ -1110,6 +1125,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		const bodyRow = (text: string): string => railFg(b.vertical) + '  ' + padAnsi(text, innerW) + '  ' + railFg(b.vertical);
 		const rows = [
 			topLine,
+			...(widgetMode === 'detailed' ? [bodyRow(rowText('本轮', snap.turn))] : []),
 			bodyRow(rowText('会话', snap.s)),
 			bodyRow(rowText('今日', snap.t)),
 			bottomFrameBorder('', outerW, theme),
@@ -1133,7 +1149,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		const s = sumRows(branch.rows);
 		const t = sumRows(mergeData(branch, todayCache.data, midnight, startOfLocalDay(now, 1)).rows);
 		const up = branch.latest;
-		const snap = { s, t, ...(up ? { up } : {}) };
+		const snap = { turn: branch.turn, s, t, ...(up ? { up } : {}) };
 		const factory = (_ui: unknown, theme: unknown) => ({
 			render: (width: number) => buildWidgetCard(snap, width, theme as ThemeLike),
 		});
@@ -1255,14 +1271,15 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				if (p === 'above' || p === 'aboveeditor') placement = 'aboveEditor';
 				else if (p === 'below' || p === 'beloweditor') placement = 'belowEditor';
 				else if (p === 'off') placement = 'off';
+				else if (p === 'compact' || p === 'standard' || p === 'detailed') widgetMode = p;
 				else {
-					ctx.ui.notify('用法：/ccusage widget above | below | off', 'warning');
+					ctx.ui.notify('用法：/ccusage widget above | below | off | compact | standard | detailed', 'warning');
 					return;
 				}
 				const temp = `${preferences}.${process.pid}.tmp`;
 				try {
 					fs.mkdirSync(agentDir, { recursive: true });
-					fs.writeFileSync(temp, JSON.stringify({ placement }) + '\n', { mode: 0o600 });
+					fs.writeFileSync(temp, JSON.stringify({ placement, mode: widgetMode }) + '\n', { mode: 0o600 });
 					fs.renameSync(temp, preferences);
 					preferenceWarning = false;
 				} catch {
@@ -1272,10 +1289,10 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				if (placement === 'off') {
 					generation++;
 					if (ctx.hasUI) ctx.ui.setWidget(WIDGET_KEY, undefined);
-					ctx.ui.notify('输入框用量条已隐藏');
+					ctx.ui.notify(`用量卡片：${widgetMode} · 已隐藏，使用 widget above 或 below 显示`);
 				} else {
 					await renderWidget(ctx, true);
-					ctx.ui.notify(`输入框用量条：${placement === 'aboveEditor' ? '输入框上方' : '输入框下方'}`);
+					ctx.ui.notify(`用量卡片：${widgetMode} · ${placement === 'aboveEditor' ? '输入框上方' : '输入框下方'}`);
 				}
 				return;
 			}

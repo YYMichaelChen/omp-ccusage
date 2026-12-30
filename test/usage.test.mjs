@@ -49,7 +49,7 @@ function fixture(t) {
 	return {
 		home, file, branch, ctx, notifications, load,
 		event: (name, e = {}) => events[name](e, ctx),
-		widget: () => card?.render(96).join('\n'),
+		widget: (width = 96) => card?.render(width).join('\n'),
 		placement: () => placement,
 		async run(args = '') { message = undefined; await command.handler(args, ctx); return message?.details; },
 		text: () => renderer(message, {}, theme).render(96).join('\n'),
@@ -289,4 +289,28 @@ test('task rollup and async transcript are each charged once to their initiating
 	fs.appendFileSync(path.join(folder, 'worker.jsonl'), lines(usage('late', 'late', 9)));
 	assert.equal((await f.run('turn')).summary[0].totals.cost, 7);
 	assert.equal((await f.run('today')).summary[0].totals.cost, 36);
+});
+
+test('three modes persist independently from placement and read old preferences', async t => {
+	const f = fixture(t);
+	fs.writeFileSync(path.join(f.home, 'ccusage.json'), '{"placement":"belowEditor"}');
+	f.branch.push(usage('before', 'before', 5), prompt('user'), usage('now', 'now', 2), upstream('now'));
+	f.load();
+	await f.event('session_start');
+	assert.equal(f.widget().split('\n').length, 4);
+	assert.doesNotMatch(f.widget(), /本轮/);
+	await f.run('widget detailed');
+	assert.equal(f.placement(), 'belowEditor');
+	assert.equal(f.widget().split('\n').length, 5);
+	assert.match(f.widget(), /本轮 +1 请求.*\$2.00[\s\S]*会话 +2 请求.*\$7.00/);
+	await f.run('widget off');
+	await f.run('widget compact');
+	f.load();
+	await f.event('session_start');
+	assert.equal(f.widget(), undefined);
+	await f.run('widget above');
+	assert.doesNotMatch(f.widget(), /\n/);
+	assert.match(f.widget(), /本轮 \$2.00.*会话 \$7.00.*今日 \$7.00.*缓存 90.0%.*上游 model/);
+	await f.run('widget standard');
+	assert.equal(f.widget().split('\n').length, 4);
 });

@@ -90,8 +90,11 @@ omp plugin link <本地仓库路径>
 | `/ccusage widget above` | 在输入框上方显示常驻用量卡片（默认） |
 | `/ccusage widget below` | 把常驻用量卡片移到输入框下方 |
 | `/ccusage widget off` | 隐藏常驻用量卡片 |
+| `/ccusage widget compact` | 极简模式：单行费用、会话缓存和上游 |
+| `/ccusage widget standard` | 标准模式（默认）：四行，显示会话和今日 |
+| `/ccusage widget detailed` | 详细模式：五行，增加本轮用量及各范围请求数 |
 
-`widget above`、`widget below` 和 `widget off` 会保存到当前 omp 配置目录的 `ccusage.json`（默认 `~/.omp/agent/ccusage.json`），重启或 `/reload` 后继续生效。仅保存显示位置或隐藏状态。配置损坏时回退到输入框上方；保存失败时本次设置仍生效，并显示提示。
+`widget above`、`widget below` 和 `widget off` 会保存到当前 omp 配置目录的 `ccusage.json`（默认 `~/.omp/agent/ccusage.json`），重启或 `/reload` 后继续生效。显示模式和位置分别保存，隐藏期间切换模式不会自动打开卡片。配置损坏时回退到输入框上方；保存失败时本次设置仍生效，并显示提示。
 
 卡片全部在本地执行，**不消耗 LLM 调用、不消耗 Token**。
 
