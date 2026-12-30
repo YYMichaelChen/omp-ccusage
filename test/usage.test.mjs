@@ -242,3 +242,51 @@ test('bad preferences recover without overwriting the file; write failure keeps 
 	assert.ok(f.notifications.some(text => text.includes('仅本次生效')));
 	assert.deepEqual(fs.readdirSync(f.home).sort(), ['ccusage.json', 'sessions']);
 });
+
+function prompt(id) {
+	return { type: 'message', id, message: { role: 'user', content: 'go' } };
+}
+
+test('turn covers tool loops, retries, interruptions, resume and branch changes', async t => {
+	const f = fixture(t);
+	f.branch.push(usage('old', 'old', 50));
+	assert.equal((await f.run('turn')).summary[0].totals.requests, 0);
+	const retry = usage('r', 'retry', 3);
+	retry.message.stopReason = 'aborted';
+	f.branch.push(prompt('user'), usage('a', '1', 2), { type: 'message', message: { role: 'user', synthetic: true } }, retry, retry,
+		{ type: 'model_usage', id: 'aux', timestamp: Date.now(), usage: { input: 1, output: 3, cost: 1 } });
+	await f.event('turn_end');
+	f.load();
+	const totals = (await f.run('turn')).summary[0].totals;
+	assert.equal(totals.requests, 3);
+	assert.equal(totals.cost, 6);
+	assert.match(f.text(), /本轮.*\$6\.00/);
+	f.branch.push(prompt('next'));
+	assert.equal((await f.run('turn')).summary[0].totals.cost, 0);
+	f.branch.pop();
+	await f.event('session_tree');
+	assert.equal((await f.run('turn')).summary[0].totals.cost, 6);
+});
+
+test('task rollup and async transcript are each charged once to their initiating turn', async t => {
+	const f = fixture(t);
+	const folder = f.file.slice(0, -6);
+	fs.mkdirSync(folder);
+	fs.writeFileSync(path.join(folder, 'sync.jsonl'), lines(usage('duplicate', 'x', 13)));
+	fs.writeFileSync(path.join(folder, 'worker.jsonl'), lines(usage('child', 'ch', 5)));
+	const task = { type: 'message', id: 'task', timestamp: Date.now(), message: { role: 'toolResult', toolName: 'task', details: {
+		usage: { input: 30, output: 20, cost: { total: 13 } }, results: [{ id: 'sync', requests: 3 }],
+		progress: [{ id: 'sync' }, { id: 'worker' }], async: { jobId: 'worker' },
+	} } };
+	f.branch.push(prompt('go'), usage('a', 'parent', 2), task);
+	fs.writeFileSync(f.file, lines(...f.branch));
+	for (const mode of ['turn', 'today']) {
+		const total = (await f.run(mode)).summary[0].totals;
+		assert.equal(total.cost, 20);
+		assert.equal(total.requests, 5);
+	}
+	f.branch.push(prompt('next'), usage('b', 'next', 7));
+	fs.appendFileSync(path.join(folder, 'worker.jsonl'), lines(usage('late', 'late', 9)));
+	assert.equal((await f.run('turn')).summary[0].totals.cost, 7);
+	assert.equal((await f.run('today')).summary[0].totals.cost, 36);
+});
