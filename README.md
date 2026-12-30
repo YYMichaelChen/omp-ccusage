@@ -118,6 +118,12 @@ omp plugin link <本地仓库路径>
 
 ## 上游模型（upstream）联动说明
 
+总览和上游专页使用相同的近 30 天口径。`upstream N` 的 N 只影响最近记录条数，不改变以下指标：
+
+- **捕获覆盖率**：能按 `responseId` 关联到捕获记录的请求 / 所有 assistant 请求。无 ID 的请求计入分母；辅助调用和子任务汇总不是逐条请求，不纳入分母。孤立的捕获记录不增加覆盖率。
+- **有效返回率**：有非空上游模型名的记录 / 去重后的捕获记录。
+- **模型一致率**：请求与返回模型相同的记录 / 两者均有值的记录。未返回、请求名未知都不算不一致。分母为零显示 `—`。
+
 上游模型捕获（`upstream-model` 区块、`/ccusage upstream` 和卡片右上角的「上游」徽标）读取会话 `.jsonl` 中 `customType: "upstream-model"` 的记录，并按 `responseId` 关联对应请求的 Token 与费用。
 
 - 记录来自独立的 `upstream-model` 扩展写入（它会拦截 `openai-codex`、`kimi-code`、`yapi-*` 等 provider 的流响应，从 SSE 帧中提取上游实际返回的 `model` 字段）。

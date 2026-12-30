@@ -30,7 +30,7 @@ interface UsageFields {
 
 interface UsageRow {
 	requests?: number;
-	rollup?: boolean;
+	auxiliary?: boolean;
 	ts: number;
 	model: string;
 	responseId?: string;
@@ -64,6 +64,11 @@ interface UpstreamRecent {
 }
 
 interface UpstreamSummary {
+	requests: number;
+	covered: number;
+	coverage: string;
+	returnRate: string;
+	unidentified: number;
 	count: number;
 	matched: number;
 	mismatch: number;
@@ -160,8 +165,8 @@ function toUsageRow(ts: number, model: unknown, u: UsageFields, responseId?: unk
 function toObsRow(ts: number, data: unknown): ObsRow | undefined {
 	if (typeof data !== 'object' || data === null || !('responseId' in data) || typeof data.responseId !== 'string' || !data.responseId || !Number.isFinite(ts)) return undefined;
 	const pick = (k: string): string | undefined => k in data && typeof Reflect.get(data, k) === 'string' ? String(Reflect.get(data, k)) : undefined;
-	const requested = pick('requested');
-	const reported = pick('reported');
+	const requested = pick('requested')?.trim();
+	const reported = pick('reported')?.trim();
 	const source = pick('source');
 	return {
 		ts,
@@ -204,7 +209,7 @@ function collectEntry(data: SessionData, o: unknown, file: string): void {
 		const results = Array.isArray(details.results) ? details.results : [];
 		if (details.usage && typeof details.usage === 'object') {
 			const row = toUsageRow(ts, 'task 子任务', details.usage);
-			row.rollup = true;
+			row.auxiliary = true;
 			row.requests = results.reduce((n, r) => n + toNum(r?.requests), 0) || 1;
 			row.entryId = entryId;
 			data.rows.push(row);
@@ -228,6 +233,7 @@ function collectEntry(data: SessionData, o: unknown, file: string): void {
 		cacheWrite: 'cacheWrite' in u ? u.cacheWrite : 0,
 		cost: 'cost' in u ? u.cost : undefined,
 	}, 'responseId' in m ? m.responseId : undefined);
+	if (o.type === 'model_usage') row.auxiliary = true;
 	row.entryId = entryId;
 	data.rows.push(row);
 }
@@ -265,17 +271,25 @@ function upstreamRate(matched: number, count: number): string {
 
 function buildUpstreamSummary(obs: ObsRow[], rows: UsageRow[]): UpstreamSummary {
 	const usageByResp = new Map<string, UsageRow['usage']>();
-	for (const r of rows) if (r.responseId) usageByResp.set(r.responseId, r.usage);
+	let requests = 0;
+	let covered = 0;
+	for (const r of rows) {
+		if (r.auxiliary) continue;
+		requests++;
+		if (r.responseId) usageByResp.set(r.responseId, r.usage);
+	}
 
 	const pairMap = new Map<string, UpstreamPair>();
 	let matched = 0;
 	let mismatch = 0;
 	let missing = 0;
+	let unidentified = 0;
 	for (const o of obs) {
-		if (o.reported) {
-			if (o.requested && o.reported === o.requested) matched += 1;
-			else mismatch += 1;
-		} else missing += 1;
+		if (usageByResp.has(o.responseId)) covered++;
+		if (!o.reported) missing++;
+		else if (!o.requested) unidentified++;
+		else if (o.reported === o.requested) matched++;
+		else mismatch++;
 
 		const key = `${o.requested ?? ''}\u0000${o.reported ?? ''}\u0000${o.reported ? '' : (o.source ?? '')}`;
 		const p: UpstreamPair = pairMap.get(key) ?? { requested: o.requested, reported: o.reported, source: o.source, count: 0, cost: 0 };
@@ -286,7 +300,12 @@ function buildUpstreamSummary(obs: ObsRow[], rows: UsageRow[]): UpstreamSummary 
 		pairMap.set(key, p);
 	}
 	const pairs = [...pairMap.values()].sort((a, b) => b.count - a.count || b.cost - a.cost);
-	return { count: obs.length, matched, mismatch, missing, rate: upstreamRate(matched, obs.length), pairs };
+	return {
+		count: obs.length, matched, mismatch, missing, unidentified, pairs, requests, covered,
+		coverage: upstreamRate(covered, requests),
+		returnRate: upstreamRate(obs.length - missing, obs.length),
+		rate: upstreamRate(matched, matched + mismatch),
+	};
 }
 
 function addUsage(t: Totals, row: UsageRow): void {
@@ -795,30 +814,45 @@ function renderCard(model: ReportModel, width: number, theme: ThemeLike): string
 		pushTableSection('每日明细', peak ? `峰值 ${peak.label} · ${totalCost(peak.totals)}` : '', renderMetricTable(model.days, innerW, '日期', 'cost', theme));
 	} else if (model.kind === 'upstream') {
 		const s = model.upSummary;
-		const rateCell = s.count > 0 ? theme.fg(s.mismatch > 0 ? 'warning' : 'success', s.rate) : theme.fg('dim', s.rate);
+		const rateCell = theme.fg(s.rate === '—' ? 'dim' : s.mismatch ? 'warning' : 'success', s.rate);
 		const segs = [
 			theme.fg('muted', '捕获 ') + boldOf(theme, String(s.count)),
+			theme.fg('muted', '覆盖率 ') + (s.coverage ?? '—'),
+			theme.fg('muted', '有效返回率 ') + (s.returnRate ?? '—'),
 			theme.fg('muted', '一致率 ') + rateCell,
-			theme.fg('muted', '不一致 ') + (s.mismatch > 0 ? theme.fg('warning', boldOf(theme, String(s.mismatch))) : theme.fg('dim', String(s.mismatch))),
-			theme.fg('muted', '未返回 ') + (theme.fg('dim', String(s.missing))),
 		];
-		const single = segs.join('    ');
-		if (plainWidth(single) <= innerW) pushBody(single);
-		else {
-			pushBody(segs[0] + '    ' + segs[1]);
-			pushBody(segs[2] + '    ' + segs[3]);
+		const counts = [
+			'关联 ' + (s.coverage ? s.covered + '/' + s.requests : '—'),
+			'可比较 ' + (s.matched + s.mismatch),
+			'不一致 ' + theme.fg(s.mismatch ? 'warning' : 'dim', String(s.mismatch)),
+			'未返回 ' + theme.fg('dim', String(s.missing)),
+			'请求未知 ' + (s.unidentified ?? '—'),
+		];
+		for (const group of [segs, counts]) {
+			let line = '';
+			for (const cell of group) {
+				if (line && plainWidth(line) + 3 + plainWidth(cell) > innerW) {
+					pushBody(line);
+					line = '';
+				}
+				line += (line ? '   ' : '') + cell;
+			}
+			pushBody(line);
 		}
 		pushTableSection('映射分布', `共 ${s.pairs.length} 种映射`, renderUpstreamPairTable(s.pairs, innerW, theme));
 		pushTableSection('最近捕获记录', `最新在前 · ${model.recent.length} 条`, renderUpstreamRecentTable(model.recent, innerW, theme));
 	}
 
 	if (model.kind === 'overview' && model.upstream && model.upstream.count > 0) {
-		pushTableSection('上游模型', `${model.upstream.count} 次 · 一致率 ${model.upstream.rate} · /ccusage upstream`, renderUpstreamPairTable(model.upstream.pairs.slice(0, 4), innerW, theme));
+		const s = model.upstream;
+		rows.push(labeledDivider('上游模型', s.count + ' 次 · /ccusage upstream', outerW, theme));
+		for (const line of wrapPlain(`覆盖率 ${s.coverage ?? '—'} · 有效返回率 ${s.returnRate ?? '—'} · 一致率 ${s.rate}`, innerW)) pushBody(line);
+		for (const line of renderUpstreamPairTable(s.pairs.slice(0, 4), innerW, theme)) pushBody(line);
 	}
 
 	pushBlank();
 	const footnote = model.kind === 'upstream'
-		? '数据来源：upstream-model 捕获 · 费用按 responseId 关联 · /upstream 可快速查看当前分支'
+		? '覆盖率=关联/请求 · 有效返回率=已返回/捕获 · 一致率=一致/可比较 · 费用按 responseId 关联'
 		: '输入=非缓存输入 · 命中率=cacheRead/总输入 · API 等效估算';
 	for (const wrapped of wrapPlain(footnote, innerW)) {
 		pushBody(theme.fg('dim', wrapped));
@@ -830,7 +864,9 @@ function renderCard(model: ReportModel, width: number, theme: ThemeLike): string
 function renderPlainFallback(model: ReportModel): string {
 	const lines: string[] = [];
 	if (model.kind === 'upstream') {
-		lines.push(`上游捕获 ${model.upSummary.count} 次，一致率 ${model.upSummary.rate}，不一致 ${model.upSummary.mismatch}，未返回 ${model.upSummary.missing}`);
+		const s = model.upSummary;
+		lines.push(`上游捕获 ${s.count} 次  覆盖率 ${s.coverage}  有效返回率 ${s.returnRate}  一致率 ${s.rate}`);
+		lines.push(`关联 ${s.covered}/${s.requests}  可比较 ${s.matched + s.mismatch}  不一致 ${s.mismatch}  未返回 ${s.missing}  请求未知 ${s.unidentified}`);
 		for (const p of model.upSummary.pairs) lines.push(`${p.requested ?? '未知'} -> ${p.reported ?? '未返回'}  次数 ${p.count}  ${totalCost(p)}`);
 		lines.push('');
 		for (const r of model.recent) lines.push(`${localDayKey(r.ts)}  ${r.requested ?? '未知'} -> ${r.reported ?? '未返回'}  ${r.cost !== undefined ? fmtCost(r.cost) : '—'}`);
@@ -838,6 +874,10 @@ function renderPlainFallback(model: ReportModel): string {
 	}
 	const row = (r: MetricRow) => `${r.label}  请求 ${r.totals.requests}  输入 ${fmtTokens(r.totals.input)}  输出 ${fmtTokens(r.totals.output)}  缓存 ${hitRate(r.totals)}  ${totalCost(r.totals)}`;
 	for (const r of model.summary) lines.push(row(r));
+	if (model.kind === 'overview' && model.upstream) {
+		const s = model.upstream;
+		lines.push(`上游覆盖率 ${s.coverage}  有效返回率 ${s.returnRate}  一致率 ${s.rate}`);
+	}
 	if (model.kind === 'overview' || model.kind === 'model' || model.kind === 'daily') {
 		if (model.days) {
 			lines.push('');

@@ -379,3 +379,32 @@ test('help, full argument replacements, aliases and explicit invalid argument er
 	}
 	assert.match(f.widget(), /本轮/);
 });
+
+test('coverage, valid returns and comparable model agreement have distinct denominators', async t => {
+	const f = fixture(t);
+	for (let i = 0; i < 100; i++) {
+		f.branch.push(usage('m' + i, String(i), 1));
+		if (i < 90) f.branch.push(upstream(String(i), i < 80 ? 'model' : i < 85 ? 'other' : '  '));
+	}
+	f.branch.push(upstream('0'), { type: 'model_usage', timestamp: Date.now(), usage: { input: 5, output: 1, cost: 5 } });
+	const overview = (await f.run()).upstream;
+	assert.match(f.text(), /覆盖率 90.0%.*有效返回率 94.4%.*一致率 94.1%/);
+	const { upSummary: s, recent } = await f.run('up 1');
+	assert.deepEqual(s, overview);
+	assert.equal(recent.length, 1);
+	assert.deepEqual([s.covered, s.requests, s.matched, s.mismatch, s.missing], [90, 100, 80, 5, 5]);
+	assert.match(f.plain(), /覆盖率 90.0%.*有效返回率 94.4%.*一致率 94.1%/);
+});
+
+test('orphan, unknown and missing upstream names never create mismatches or inflate coverage', async t => {
+	const f = fixture(t);
+	let s = (await f.run('up')).upSummary;
+	assert.deepEqual([s.coverage, s.returnRate, s.rate], ['—', '—', '—']);
+	const orphan = upstream('orphan');
+	delete orphan.data.requested;
+	f.branch.push(usage('a', '1', 1), usage('b', undefined, 1), orphan, upstream('1', ''));
+	s = (await f.run('up')).upSummary;
+	assert.deepEqual([s.coverage, s.returnRate, s.rate], ['50.0%', '50.0%', '—']);
+	assert.deepEqual([s.unidentified, s.mismatch, s.missing], [1, 0, 1]);
+	assert.match(f.text(35), /一致率 —/);
+});
