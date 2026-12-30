@@ -507,3 +507,34 @@ test('month end compares only overlapping dates, leaving full totals unchanged',
 	await f.run('month 2024-02');
 	assert.doesNotMatch(f.plain(), /预计全月|同期/);
 });
+
+test('cache benefits use each request price and include writes, not just read hit rate', async t => {
+	const f = fixture(t);
+	const a = usage('a', 'r', { total: 3, input: 1, cacheRead: 0.5, cacheWrite: 1.5 });
+	a.message.usage.cacheWrite = 10;
+	const b = usage('b', 's', { total: 3, input: 2, cacheRead: 1 });
+	b.message.model = 'other';
+	fs.writeFileSync(f.file, lines(a, b));
+	const r = await f.run('cache 7');
+	assert.match(f.text(), /总输入 210 · 非缓存 20 · 缓存读取 180 · 写入 10/);
+	assert.match(f.plain(), /读取费用 \$1.50 · 写入费用 \$1.50 · 预计净节省 \$25.00/);
+	assert.equal(r.sections[0].rows.length, 2);
+	assert.equal(r.sections[1].rows.length, 7);
+	f.branch.push(usage('c', 'unpriced', 1));
+	await f.run('cache');
+	assert.match(f.text(), /读取费用 —.*预计净节省 —/);
+});
+
+test('premium writes report extra cost; zero non-cached input cannot supply a unit price', async t => {
+	const f = fixture(t);
+	const r = usage('a', 'x', { total: 3, input: 1, cacheWrite: 2 });
+	Object.assign(r.message.usage, { cacheRead: 0, cacheWrite: 10 });
+	f.branch.push(r);
+	await f.run('cache');
+	assert.match(f.plain(), /预计额外成本 \$1.00/);
+	const cached = usage('b', 'y', { total: 1, input: 0, cacheRead: 1 });
+	cached.message.usage.input = 0;
+	f.branch.push(cached);
+	await f.run('cache');
+	assert.match(f.plain(), /读取费用 \$1.00.*预计净节省 —/);
+});

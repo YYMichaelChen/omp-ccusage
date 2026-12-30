@@ -14,6 +14,7 @@ const commands = [
 	['monthly', '近 N 个自然月（默认 6，上限 36）'],
 	['model', '近 30 天模型分析'],
 	['provider', '服务商费用及分模型明细 · 默认近 30 天'],
+	['cache', '缓存读写、节省估算与命中率趋势 · 默认近 30 天'],
 	['project', '项目费用排名 · current 仅看当前项目'],
 	['session', '当前分支会话分析与单轮费用'],
 	['sessions', '高消耗会话排名 · 默认近 30 天'],
@@ -21,7 +22,7 @@ const commands = [
 	['widget', '设置常驻卡片位置和显示模式'],
 	['help', '查看使用帮助'],
 ];
-const dayCommands = new Set(['daily', 'project', 'sessions', 'provider']);
+const dayCommands = new Set(['daily', 'project', 'sessions', 'provider', 'cache']);
 const selectors = new Map<string, string[][]>([
 	['project', [['current', '当前项目近 30 天']]],
 ]);
@@ -41,6 +42,7 @@ interface UsageFields {
 }
 
 interface UsageRow {
+	prices?: { input?: number; read?: number; write?: number };
 	provider?: string;
 	turn?: number;
 	origin?: Origin;
@@ -169,13 +171,19 @@ function toNum(v: unknown): number {
 	return typeof v === 'number' && Number.isFinite(v) ? v : 0;
 }
 
+function recordedPrice(value: unknown): number | undefined {
+	return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
 function toUsageRow(ts: number, model: unknown, u: UsageFields, responseId?: unknown): UsageRow {
 	const rawCost = u.cost;
 	const value = rawCost && typeof rawCost === 'object' && 'total' in rawCost ? rawCost.total : rawCost;
 	const cost = typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+	const prices = rawCost && typeof rawCost === 'object' ? rawCost as Record<string, unknown> : undefined;
 	return {
 		ts,
 		model: typeof model === 'string' && model.length > 0 ? model : 'unknown',
+		prices: prices ? { input: recordedPrice(prices.input), read: recordedPrice(prices.cacheRead), write: recordedPrice(prices.cacheWrite) } : undefined,
 		...(typeof responseId === 'string' && responseId ? { responseId } : {}),
 		usage: {
 			input: toNum(u.input),
@@ -433,6 +441,29 @@ function monthStart(now: Date, offset = 0): Date {
 
 function monthKey(date: Date): string {
 	return localDayKey(date.getTime()).slice(0, 7);
+}
+
+function cacheNotes(rows: UsageRow[], totals: Totals): string[] {
+	let read: number | undefined = 0;
+	let write: number | undefined = 0;
+	let saved: number | undefined = 0;
+	for (const { usage, prices, requests } of rows) {
+		const cached = usage.cacheRead + usage.cacheWrite;
+		if (!cached) continue;
+		const rc = usage.cacheRead ? prices?.read : 0;
+		const wc = usage.cacheWrite ? prices?.write : 0;
+		read = read === undefined || rc === undefined ? undefined : read + rc;
+		write = write === undefined || wc === undefined ? undefined : write + wc;
+		// Do not infer a unit price across requests, tiers or task rollups.
+		if (!usage.input || !prices?.input || requests !== undefined || rc === undefined || wc === undefined) saved = undefined;
+		else if (saved !== undefined) saved += cached * (prices.input / usage.input) - rc - wc;
+	}
+	const net = saved === undefined ? '预计净节省 —（缺少逐请求单价或费用明细）'
+		: saved < 0 ? '预计额外成本 ' + fmtCost(-saved) : '预计净节省 ' + fmtCost(saved);
+	return [
+		`总输入 ${fmtTokens(totals.input + totals.cacheRead + totals.cacheWrite)} · 非缓存 ${fmtTokens(totals.input)} · 缓存读取 ${fmtTokens(totals.cacheRead)} · 写入 ${fmtTokens(totals.cacheWrite)}`,
+		`读取费用 ${read === undefined ? '—' : fmtCost(read)} · 写入费用 ${write === undefined ? '—' : fmtCost(write)} · ${net}`,
+	];
 }
 
 function comparison(current: Totals, previous: Totals): string {
@@ -1424,6 +1455,16 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			return { kind: 'analysis', subtitle: label + ' · 自然周期', summary: [{ label, totals }, ...comparisonRows],
 				notes: [localDayKey(since) + ' 至 ' + localDayKey(until - 1), ...notes],
 				sections: [{ title: monthly ? '每月明细' : '每日明细', header: monthly ? '月份' : '日期', rows: periods }] };
+		}
+		if (mode === 'cache') {
+			const totals = sumRows(rows);
+			const models = ranked(rows, r => (r.provider ? r.provider + ' / ' : '') + r.model);
+			const trend = dailyTotals(rows, now, Math.min(days, 14));
+			return { kind: 'analysis', subtitle: '缓存效益 · 近 ' + days + ' 天', summary: [{ label: '合计', totals }],
+				notes: cacheNotes(rows, totals), sections: [
+					{ title: '各模型命中率', header: '模型', rows: models },
+					{ title: '命中率趋势 · 近 ' + trend.length + ' 天', header: '日期', rows: trend },
+				] };
 		}
 		if (mode === 'provider') {
 			const providers = ranked(rows, r => r.provider || '未知');
