@@ -365,7 +365,8 @@ test('help, full argument replacements, aliases and explicit invalid argument er
 	const f = fixture(t);
 	assert.deepEqual(f.complete('tu'), ['turn']);
 	assert.deepEqual(f.complete('widget d'), ['widget detailed']);
-	assert.deepEqual(f.complete('up 1'), ['up 15']);
+	assert.ok(f.complete('up ').includes('up 15'));
+	for (const input of ['up', 'day', 'up 1', 'upstream 2', 'daily 3', 'day 9']) assert.equal(f.complete(input), undefined);
 	assert.ok(f.complete('daily ').includes('daily 365'));
 	assert.equal(f.complete('today '), undefined);
 	await f.run('widget compact');

@@ -1330,11 +1330,13 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			const input = prefix.trimStart().toLowerCase().replace(/\s+/g, ' ');
 			const [name, arg, extra] = input.split(' ');
 			const sub = aliases.get(name) ?? name;
-			if (extra !== undefined) return null;
+			// Enter accepts the highlighted suggestion. A valid alias or number must submit as typed.
+			if (extra !== undefined || (arg === undefined && aliases.has(name))) return null;
 			let options: string[][];
 			if (arg === undefined) options = commands;
 			else if (sub === 'widget') options = widgetOptions;
 			else if (sub === 'daily' || sub === 'upstream') {
+				if (arg) return null;
 				const days = sub === 'daily';
 				options = (days ? [7, 14, 30, 90, 365] : [5, 15, 30, 50, 200]).map(n => [String(n), days ? '最近 ' + n + ' 天' : '最近 ' + n + ' 条']);
 			} else return null;
