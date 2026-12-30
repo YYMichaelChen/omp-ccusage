@@ -538,3 +538,33 @@ test('premium writes report extra cost; zero non-cached input cannot supply a un
 	await f.run('cache');
 	assert.match(f.plain(), /读取费用 \$1.00.*预计净节省 —/);
 });
+
+test('upstream filters keep scope denominators, sum all matching costs before limiting and show projects', async t => {
+	const f = fixture(t);
+	const now = +new Date(2025, 7, 5, 12);
+	t.mock.timers.enable({ apis: ['Date'], now });
+	const old = upstream('old', 'beta');
+	old.timestamp = new Date(2025, 5, 1).toISOString();
+	f.branch.push(old, usage('x', 'old', 2, Date.parse(old.timestamp)), upstream('ok'), usage('ok', 'ok', 1));
+	const recent = upstream('a', 'other');
+	const earlier = upstream('b', 'other');
+	earlier.timestamp = new Date(now - 500).toISOString();
+	fs.writeFileSync(f.file, lines({ type: 'session', cwd: '/work/alpha' }, usage('a', 'a', 3), recent, usage('b', 'b', 5), earlier, upstream('none', ''), usage('n', 'none', 0)));
+	const filtered = await f.run('up today mismatch 1');
+	assert.equal(filtered.upSummary.count, 4);
+	assert.deepEqual(filtered.recent.map(x => [x.cost, x.project]), [[3, 'alpha']]);
+	assert.match(f.text(), /不一致 2 条 · 涉及费用 \$8.00/);
+	assert.match(f.plain(), /最近变化 .*alpha/);
+	assert.deepEqual((await f.run('up session mismatch')).recent.map(x => x.cost), [2]);
+	assert.equal((await f.run('up missing')).recent[0].cost, 0);
+	assert.doesNotMatch(f.text(), /未观测/);
+	assert.match(f.text(), /未返回.*\$0\.00 +未返回/);
+	assert.equal((await f.run('up session missing')).recent.length, 0);
+	assert.match(f.text(), /没有符合条件/);
+	assert.deepEqual(f.complete('up today mis').sort(), ['up today mismatch', 'up today missing']);
+	assert.equal(f.complete('up today mismatch 1'), undefined);
+	for (const invalid of ['up today session', 'up mismatch missing', 'up 2 3', 'up missing -1']) {
+		assert.equal(await f.run(invalid), undefined);
+		assert.match(f.notifications.at(-1), /用法/);
+	}
+});

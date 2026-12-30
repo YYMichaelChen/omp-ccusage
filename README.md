@@ -98,6 +98,7 @@ omp plugin link <本地仓库路径>
 | `/ccusage session` | 当前分支的总量、轮数、每轮平均请求与费用、缓存读写、单轮峰值及高消耗轮次。轮均不含首次用户提示之前的请求 |
 | `/ccusage sessions [N]` | 近 N 天费用最高的 20 个会话（默认 30，最多 365），显示会话 ID 尾部与项目；合计包含所有会话 |
 | `/ccusage upstream [N]` | 上游模型捕获专页：一致率、映射分布、最近 N 条记录（默认 15，最大 200）；缩写 `/ccusage up` |
+| `/ccusage up [today|session] [mismatch|missing] [N]` | 限定今日或当前分支，筛选确认不一致或未返回。例如 `/ccusage up today mismatch 10` |
 | `/ccusage widget above` | 在输入框上方显示常驻用量卡片（默认） |
 | `/ccusage widget below` | 把常驻用量卡片移到输入框下方 |
 | `/ccusage widget off` | 隐藏常驻用量卡片 |
@@ -133,7 +134,7 @@ omp plugin link <本地仓库路径>
 
 ## 上游模型（upstream）联动说明
 
-总览和上游专页使用相同的近 30 天口径。`upstream N` 的 N 只影响最近记录条数，不改变以下指标：
+总览和上游专页默认使用相同的近 30 天口径。`today` 限定为今日，`session` 使用当前分支全部历史。筛选只改变映射、涉及费用和最近记录，不改变所选范围的整体指标；N 只限制最近列表。`missing` 表示已捕获但未返回模型名，不含完全未观测的请求。`mismatch` 还显示不一致率最高的请求模型（含样本数）和最近一次变化的时间与项目。
 
 - **捕获覆盖率**：能按 `responseId` 关联到捕获记录的请求 / 所有 assistant 请求。无 ID 的请求计入分母；辅助调用和子任务汇总不是逐条请求，不纳入分母。孤立的捕获记录不增加覆盖率。
 - **有效返回率**：有非空上游模型名的记录 / 去重后的捕获记录。

@@ -18,13 +18,14 @@ const commands = [
 	['project', '项目费用排名 · current 仅看当前项目'],
 	['session', '当前分支会话分析与单轮费用'],
 	['sessions', '高消耗会话排名 · 默认近 30 天'],
-	['upstream', '近 30 天上游统计及最近 N 条（默认 15，上限 200）'],
+	['upstream', '上游统计 · 条数默认 15，上限 200'],
 	['widget', '设置常驻卡片位置和显示模式'],
 	['help', '查看使用帮助'],
 ];
 const dayCommands = new Set(['daily', 'project', 'sessions', 'provider', 'cache']);
 const selectors = new Map<string, string[][]>([
 	['project', [['current', '当前项目近 30 天']]],
+	['upstream', [['mismatch', '确认不一致'], ['missing', '未返回模型名'], ['today', '今日'], ['session', '当前分支']]],
 ]);
 
 const widgetOptions = [
@@ -74,6 +75,7 @@ interface UpstreamPair {
 }
 
 interface UpstreamRecent {
+	project?: string;
 	ts: number;
 	requested?: string;
 	reported?: string;
@@ -131,7 +133,7 @@ type ReportModel =
 	| { kind: 'overview' | 'model'; subtitle: string; summary: MetricRow[]; days?: MetricRow[]; models: ModelMetric[]; totalModelCost: number; upstream?: UpstreamSummary }
 	| { kind: 'today'; subtitle: string; summary: MetricRow[]; models: ModelMetric[]; buckets: MetricRow[]; totalModelCost: number; notes?: string[] }
 	| { kind: 'daily'; subtitle: string; summary: MetricRow[]; days: MetricRow[] }
-	| { kind: 'upstream'; subtitle: string; upSummary: UpstreamSummary; recent: UpstreamRecent[] };
+	| { kind: 'upstream'; subtitle: string; upSummary: UpstreamSummary; recent: UpstreamRecent[]; filtered?: UpstreamPair[]; notes?: string[] };
 
 interface ThemeLike {
 	fg(key: string, text: string): string;
@@ -377,6 +379,50 @@ function buildUpstreamSummary(obs: ObsRow[], rows: UsageRow[]): UpstreamSummary 
 		returnRate: upstreamRate(obs.length - missing, obs.length),
 		rate: upstreamRate(matched, matched + mismatch),
 	};
+}
+
+function upstreamReport(data: SessionData, scope: string, filter: string | undefined, limit: number): ReportModel {
+	const { rows, obs } = data;
+	const upSummary = buildUpstreamSummary(obs, rows);
+	const different = (o: ObsRow | UpstreamPair) => !!o.requested && !!o.reported && o.requested !== o.reported;
+	const match = filter === 'mismatch' ? different : filter === 'missing' ? (o: ObsRow | UpstreamPair) => !o.reported : undefined;
+	const selected = match ? obs.filter(match) : obs;
+	const filtered = match ? upSummary.pairs.filter(match) : undefined;
+	const byResponse = new Map<string, UsageRow>();
+	for (const r of rows) if (r.responseId) byResponse.set(r.responseId, r);
+	selected.sort((a, b) => b.ts - a.ts);
+	const recent = selected.slice(0, limit).map(o => {
+		const row = byResponse.get(o.responseId);
+		const origin = row?.origin ?? o.origin;
+		return { ts: o.ts, requested: o.requested, reported: o.reported, source: o.source,
+			project: origin ? projectLabel(origin.project) : '未知', cost: row?.usage.cost };
+	});
+	const notes: string[] = [];
+	const label = filter === 'mismatch' ? '不一致' : filter === 'missing' ? '未返回' : '';
+	if (filtered) {
+		const total: UpstreamPair = { cost: 0, count: selected.length, unknownCosts: 0 };
+		for (const pair of filtered) {
+			total.cost += pair.cost;
+			total.unknownCosts = (total.unknownCosts ?? 0) + (pair.unknownCosts ?? 0);
+		}
+		notes.push(`筛选：${label} ${selected.length} 条 · 涉及费用 ${totalCost(total)}`);
+		if (!selected.length) notes.push('没有符合条件的捕获记录');
+	}
+	if (filter === 'mismatch' && recent.length) {
+		const rates = new Map<string, { changes: number; comparable: number }>();
+		for (const pair of upSummary.pairs) {
+			if (!pair.requested || !pair.reported) continue;
+			const t = rates.get(pair.requested) ?? { changes: 0, comparable: 0 };
+			t.comparable += pair.count;
+			if (different(pair)) t.changes += pair.count;
+			rates.set(pair.requested, t);
+		}
+		const [name, rate] = [...rates].sort(([, a], [, b]) => b.changes / b.comparable - a.changes / a.comparable || b.changes - a.changes)[0];
+		notes.push(`不一致率最高 ${name} · ${upstreamRate(rate.changes, rate.comparable)}（${rate.changes}/${rate.comparable}）`);
+		const latest = new Date(recent[0].ts);
+		notes.push(`最近变化 ${localDayKey(recent[0].ts)} ${latest.toTimeString().slice(0, 5)} · ${recent[0].project}`);
+	}
+	return { kind: 'upstream', subtitle: scope + (label ? ' · ' + label : '') + ' · ' + limit + ' 条', upSummary, recent, filtered, notes };
 }
 
 function addUsage(t: Totals, row: UsageRow): void {
@@ -743,7 +789,7 @@ function padLeftAnsi(s: string, width: number): string {
 }
 
 function upstreamStatus(o: { requested?: string; reported?: string; source?: string }, theme: ThemeLike): string {
-	if (!o.reported) return theme.fg('dim', o.source ? '未返回' : '未观测');
+	if (!o.reported) return theme.fg('dim', '未返回');
 	if (!o.requested) return theme.fg('dim', '未知');
 	if (o.reported === o.requested) return theme.fg('success', '一致');
 	return theme.fg('warning', '不一致');
@@ -786,6 +832,7 @@ function renderUpstreamPairTable(pairs: UpstreamPair[], innerW: number, theme: T
 function renderUpstreamRecentTable(recent: UpstreamRecent[], innerW: number, theme: ThemeLike): TableLine[] {
 	const specs: ColSpec[] = [
 		{ id: 'time', header: '时间', w: 11, min: 11, align: 'left', flex: 0, priority: 3 },
+		{ id: 'project', header: '项目', w: 14, min: 6, align: 'left', flex: 1, priority: 5 },
 		{ id: 'req', header: '请求模型', w: 18, min: 10, align: 'left', flex: 2, priority: 2 },
 		{ id: 'reported', header: '上游返回', w: 18, min: 10, align: 'left', flex: 2, priority: 0 },
 		{ id: 'cost', header: '费用', w: 10, min: 7, align: 'right', flex: 1, priority: 4 },
@@ -803,6 +850,7 @@ function renderUpstreamRecentTable(recent: UpstreamRecent[], innerW: number, the
 		const timeText = `${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
 		const cells = cols.map(({ spec, width }) => {
 			if (spec.id === 'time') return theme.fg('muted', fitPlain(timeText, width));
+			if (spec.id === 'project') return fitPlain(r.project ?? '—', width);
 			if (spec.id === 'req') return fitPlain(r.requested ?? '未知', width);
 			if (spec.id === 'reported') return upstreamReportedCell(r, width, theme);
 			if (spec.id === 'cost') return styleCost(theme, fitPlain(r.cost !== undefined ? fmtCost(r.cost) : '—', width, 'right'));
@@ -957,7 +1005,9 @@ function renderCard(model: ReportModel, width: number, theme: ThemeLike): string
 			}
 			pushBody(line);
 		}
-		pushTableSection('映射分布', `共 ${s.pairs.length} 种映射`, renderUpstreamPairTable(s.pairs, innerW, theme));
+		for (const note of model.notes ?? []) for (const line of wrapPlain(note, innerW)) pushBody(line);
+		const pairs = model.filtered ?? s.pairs;
+		pushTableSection('映射分布', `共 ${pairs.length} 种映射`, renderUpstreamPairTable(pairs, innerW, theme));
 		pushTableSection('最近捕获记录', `最新在前 · ${model.recent.length} 条`, renderUpstreamRecentTable(model.recent, innerW, theme));
 	}
 
@@ -985,9 +1035,10 @@ function renderPlainFallback(model: ReportModel): string {
 		const s = model.upSummary;
 		lines.push(`上游捕获 ${s.count} 次  覆盖率 ${s.coverage}  有效返回率 ${s.returnRate}  一致率 ${s.rate}`);
 		lines.push(`关联 ${s.covered}/${s.requests}  可比较 ${s.matched + s.mismatch}  不一致 ${s.mismatch}  未返回 ${s.missing}  请求未知 ${s.unidentified}`);
-		for (const p of model.upSummary.pairs) lines.push(`${p.requested ?? '未知'} -> ${p.reported ?? '未返回'}  次数 ${p.count}  ${totalCost(p)}`);
+		lines.push(...model.notes ?? []);
+		for (const p of model.filtered ?? model.upSummary.pairs) lines.push(`${p.requested ?? '未知'} -> ${p.reported ?? '未返回'}  次数 ${p.count}  ${totalCost(p)}`);
 		lines.push('');
-		for (const r of model.recent) lines.push(`${localDayKey(r.ts)}  ${r.requested ?? '未知'} -> ${r.reported ?? '未返回'}  ${r.cost !== undefined ? fmtCost(r.cost) : '—'}`);
+		for (const r of model.recent) lines.push(`${localDayKey(r.ts)} ${new Date(r.ts).toTimeString().slice(0, 5)}  ${r.project ?? '—'}  ${r.requested ?? '未知'} -> ${r.reported ?? '未返回'}  ${r.cost !== undefined ? fmtCost(r.cost) : '—'}`);
 		return lines.join('\n');
 	}
 	const row = (r: MetricRow) => `${r.label}  请求 ${r.totals.requests}  输入 ${fmtTokens(r.totals.input)}  输出 ${fmtTokens(r.totals.output)}  缓存 ${hitRate(r.totals)}  ${totalCost(r.totals)}`;
@@ -1364,11 +1415,21 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		ctx.ui.setWidget(WIDGET_KEY, factory as never, { placement });
 	}
 
-	async function buildReport(ctx: ExtensionContext, mode: string, arg?: string): Promise<ReportModel> {
+	async function buildReport(ctx: ExtensionContext, mode: string, arg?: string, options: string[] = []): Promise<ReportModel> {
 		const daysArg = Number(arg);
 		const now = new Date();
 		const todayStart = startOfLocalDay(now);
 		const branch = await branchData(ctx, mode === 'session');
+		if (mode === 'upstream') {
+			const filter = options.find(s => s === 'mismatch' || s === 'missing');
+			const limit = Math.min(Number(options.find(s => /^\d+$/.test(s)) ?? 15), 200);
+			if (options.includes('session')) return upstreamReport(branch, '当前分支', filter, limit);
+			const today = options.includes('today');
+			const start = today ? todayStart : startOfLocalDay(now, -29);
+			const disk = await readData(sessionsRoot(ctx), start);
+			if (disk.incomplete && ctx.hasUI) ctx.ui.notify('部分会话日志无法读取，统计可能不完整', 'warning');
+			return upstreamReport(mergeData(branch, disk, start, startOfLocalDay(now, 1)), today ? '今日' : '近 30 天', filter, limit);
+		}
 		if (mode === 'turn') return { kind: 'turn', subtitle: '当前分支 · 最近一轮', summary: [{ label: '本轮', totals: branch.turn, highlight: true }] };
 		if (mode === 'session') {
 			const totals = sumRows(branch.rows);
@@ -1539,24 +1600,6 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			};
 		}
 
-		if (mode === 'upstream') {
-			const limit = daysArg && daysArg > 0 ? Math.min(Math.floor(daysArg), 200) : 15;
-			obs.sort((a, b) => b.ts - a.ts);
-			const upSummary = buildUpstreamSummary(obs, rows);
-			const costByResp = new Map<string, number>();
-			for (const r of rows) if (r.responseId && r.usage.cost !== undefined) costByResp.set(r.responseId, r.usage.cost);
-			const recent: UpstreamRecent[] = obs.slice(0, limit).map((o) => {
-				const cost = costByResp.get(o.responseId);
-				return {
-					ts: o.ts,
-					...(o.requested ? { requested: o.requested } : {}),
-					...(o.reported ? { reported: o.reported } : {}),
-					...(o.source ? { source: o.source } : {}),
-					...(cost !== undefined ? { cost } : {}),
-				};
-			});
-			return { kind: 'upstream', subtitle: `近 30 天 · ${limit} 条`, upSummary, recent };
-		}
 
 		if (mode === 'daily') {
 			const dayRows = dailyTotals(rows, now, days);
@@ -1603,6 +1646,17 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			const input = prefix.trimStart().toLowerCase().replace(/\s+/g, ' ');
 			const [name, arg, extra] = input.split(' ');
 			const sub = aliases.get(name) ?? name;
+			if (sub === 'upstream' && arg !== undefined) {
+				const tokens = input.split(' ');
+				const last = tokens.pop()!;
+				if (/^\d/.test(last) || tokens.some(s => /^\d/.test(s))) return null;
+				const choices = selectors.get(sub)!.filter(([word]) => {
+					const group = word === 'today' || word === 'session' ? ['today', 'session'] : ['mismatch', 'missing'];
+					return word.startsWith(last) && !tokens.some(t => group.includes(t));
+				});
+				if (!last) for (const n of [5, 15, 30, 50, 200]) choices.push([String(n), '最近 ' + n + ' 条']);
+				return choices.length ? choices.map(([word, description]) => ({ value: tokens.join(' ') + ' ' + word, label: word, description })) : null;
+			}
 			// Enter accepts the highlighted suggestion. A valid alias or number must submit as typed.
 			if (extra !== undefined || (arg === undefined && (aliases.has(name) || commands.some(([cmd]) => cmd === name)))) return null;
 			let options: string[][];
@@ -1614,12 +1668,9 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				options = sub === 'month' ? [0, -1, -2].map(i => [monthKey(monthStart(now, i)), '自然月'])
 					: [3, 6, 12, 24, 36].map(n => [String(n), '近 ' + n + ' 个月']);
 			}
-			else if (dayCommands.has(sub) || sub === 'upstream') {
-				const days = dayCommands.has(sub);
+			else if (dayCommands.has(sub)) {
 				options = [...(selectors.get(sub) ?? [])];
-				if (!arg) for (const n of days ? [7, 14, 30, 90, 365] : [5, 15, 30, 50, 200]) {
-					options.push([String(n), days ? '最近 ' + n + ' 天' : '最近 ' + n + ' 条']);
-				}
+				if (!arg) for (const n of [7, 14, 30, 90, 365]) options.push([String(n), '最近 ' + n + ' 天']);
 			} else return null;
 			const items = options.filter(([word]) => word.startsWith(arg ?? name)).map(([word, description]) => ({
 				value: arg === undefined ? word : name + ' ' + word, label: word, description,
@@ -1637,7 +1688,20 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				ctx.ui.notify('用法：/ccusage month [YYYY-MM]，不能晚于本月', 'warning');
 				return;
 			}
-			const numeric = dayCommands.has(sub) || sub === 'upstream' || sub === 'monthly';
+			const numeric = dayCommands.has(sub) || sub === 'monthly';
+			const upstreamArgs = sub === 'upstream' ? parts.splice(1) : [];
+			if (upstreamArgs.length) {
+				const groups = new Set<string>();
+				for (const arg of upstreamArgs) {
+					const group = arg === 'today' || arg === 'session' ? 'scope' : arg === 'missing' || arg === 'mismatch' ? 'filter'
+						: /^[1-9]\d*$/.test(arg) && Number.isSafeInteger(Number(arg)) ? 'limit' : undefined;
+					if (!group || groups.has(group)) {
+						ctx.ui.notify('用法：/ccusage upstream [today|session] [mismatch|missing] [N]', 'warning');
+						return;
+					}
+					groups.add(group);
+				}
+			}
 			const selected = selectors.get(sub)?.some(([name]) => name === parts[1]);
 			if (parts.length > (numeric || sub === 'month' || sub === 'widget' ? 2 : 1) ||
 				(numeric && !selected && parts.length === 2 && (!/^[1-9]\d*$/.test(parts[1]) || !Number.isSafeInteger(Number(parts[1]))))) {
@@ -1648,6 +1712,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				const content = [
 					'/ccusage  用量总览 · 近 30 天',
 					...commands.map(([name, description]) => '  ' + name + (dayCommands.has(name) || name === 'upstream' || name === 'monthly' ? ' [N]' : name === 'month' ? ' [YYYY-MM]' : '') + '  ' + description),
+					'  up [today|session] [mismatch|missing] [N] · 不一致 / 未返回',
 					'/ccusage widget <选项>  当前：' + widgetMode + ' · ' + placement,
 					...widgetOptions.map(([name, description]) => '  ' + name + '  ' + description),
 					'别名：今日 = today · day = daily · up = upstream · ? = help',
@@ -1685,7 +1750,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				}
 				return;
 			}
-			const report = await buildReport(ctx, sub || 'overview', parts[1]);
+			const report = await buildReport(ctx, sub || 'overview', parts[1], upstreamArgs);
 			await pi.sendMessage({
 				customType: 'ccusage-report',
 				content: renderPlainFallback(report),
