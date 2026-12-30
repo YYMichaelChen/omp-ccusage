@@ -457,3 +457,26 @@ test('same model across providers splits by recorded provider and preserves unpr
 	assert.match(f.text(), /cloud \/ model/);
 	assert.match(f.plain(), /未知 \/ model.*—/);
 });
+
+test('Monday week and leap month windows exclude neighboring dates and retain empty months', async t => {
+	const now = +new Date(2024, 2, 3, 13);
+	t.mock.timers.enable({ apis: ['Date'], now });
+	const f = fixture(t);
+	for (const [i, ts] of [new Date(2023, 11, 31), new Date(2024, 1, 25, 23, 59), new Date(2024, 1, 26), new Date(2024, 1, 29, 23, 59), new Date(2024, 2, 1)].entries()) {
+		f.branch.push(usage(String(i), undefined, 1, +ts));
+	}
+	assert.equal((await f.run('week')).summary[0].totals.requests, 3);
+	assert.equal((await f.run('month')).summary[0].totals.requests, 1);
+	const leap = await f.run('month 2024-02');
+	assert.equal(leap.sections[0].rows.length, 29);
+	assert.equal(leap.summary[0].totals.requests, 3);
+	assert.match(f.text(), /2024-02-29/);
+	const monthly = await f.run('monthly 4');
+	assert.deepEqual(monthly.sections[0].rows.map(r => r.totals.requests), [1, 3, 0, 1]);
+	assert.equal((await f.run('monthly 100')).sections[0].rows.length, 36);
+	assert.equal(f.complete('month'), undefined);
+	for (const arg of ['month 2024-04', 'month 2023-13', 'month 2023-2', 'monthly 0']) {
+		assert.equal(await f.run(arg), undefined);
+		assert.match(f.notifications.at(-1), /用法/);
+	}
+});

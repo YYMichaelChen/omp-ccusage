@@ -88,6 +88,9 @@ omp plugin link <本地仓库路径>
 | `/ccusage turn` | 当前分支最近一轮的请求、Token、缓存和费用 |
 | `/ccusage today` | 今日报表：按模型、按 5 小时时段分布 |
 | `/ccusage daily N` | 最近 N 天明细（默认 30 天，最大 365 天） |
+| `/ccusage week` | 本周明细，按本地时间从周一开始 |
+| `/ccusage month [YYYY-MM]` | 本月或指定历史自然月的每日明细（例如 `month 2026-11`） |
+| `/ccusage monthly [N]` | 含本月在内的近 N 个自然月，默认 6，最多 36；保留无用量月份 |
 | `/ccusage model` | 近 30 天模型费用与缓存命中率明细 |
 | `/ccusage provider [N]` | 近 N 天服务商费用排名和服务商 / 模型明细（默认 30，最多 365）。未记录 provider 的请求及聚合子任务归入「未知」 |
 | `/ccusage project [N]` | 项目费用排名，默认近 30 天，最多 365 天；`project current` 仅看当前项目近 30 天 |

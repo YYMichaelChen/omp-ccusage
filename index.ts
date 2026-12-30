@@ -9,6 +9,9 @@ const commands = [
 	['turn', '本轮请求、Token、缓存和费用'],
 	['today', '今日按模型和时段汇总'],
 	['daily', '最近 N 天明细（默认 30，上限 365）'],
+	['week', '本周 · 周一起算'],
+	['month', '本月或指定自然月 YYYY-MM'],
+	['monthly', '近 N 个自然月（默认 6，上限 36）'],
 	['model', '近 30 天模型分析'],
 	['provider', '服务商费用及分模型明细 · 默认近 30 天'],
 	['project', '项目费用排名 · current 仅看当前项目'],
@@ -422,6 +425,14 @@ function localDayKey(ts: number): string {
 
 function startOfLocalDay(d: Date, offset = 0): number {
 	return new Date(d.getFullYear(), d.getMonth(), d.getDate() + offset).getTime();
+}
+
+function monthStart(now: Date, offset = 0): Date {
+	return new Date(now.getFullYear(), now.getMonth() + offset, 1);
+}
+
+function monthKey(date: Date): string {
+	return localDayKey(date.getTime()).slice(0, 7);
 }
 
 function dailyTotals(rows: UsageRow[], now: Date, days: number): MetricRow[] {
@@ -1341,10 +1352,36 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		}
 		const tomorrow = startOfLocalDay(now, 1);
 		const days = daysArg && daysArg >= 1 ? Math.min(Math.floor(daysArg), 365) : 30;
-		const since = startOfLocalDay(now, mode === 'today' ? 0 : dayCommands.has(mode) ? 1 - days : -29);
+		const months = mode === 'monthly' ? Math.min(daysArg || 6, 36) : 1;
+		const month = mode === 'month' && arg ? new Date(arg + '-01T00:00:00') : monthStart(now, 1 - months);
+		const weekOffset = (now.getDay() + 6) % 7;
+		const since = mode === 'week' ? startOfLocalDay(now, -weekOffset)
+			: mode === 'month' || mode === 'monthly' ? month.getTime()
+			: startOfLocalDay(now, mode === 'today' ? 0 : dayCommands.has(mode) ? 1 - days : -29);
+		const until = mode === 'month' ? Math.min(tomorrow, monthStart(month, 1).getTime()) : tomorrow;
 		const disk = await readData(sessionsRoot(ctx), since);
 		if (disk.incomplete && ctx.hasUI) ctx.ui.notify('部分会话日志无法读取，统计可能不完整', 'warning');
-		const { rows, obs } = mergeData(branch, disk, since, tomorrow);
+		const { rows, obs } = mergeData(branch, disk, since, until);
+		if (mode === 'week' || mode === 'month' || mode === 'monthly') {
+			const monthly = mode === 'monthly';
+			const label = monthly ? '近 ' + months + ' 个月' : mode === 'week' ? '本周' : monthKey(month);
+			const end = new Date(until - 1);
+			let periods: MetricRow[];
+			if (monthly) {
+				periods = Array.from({ length: months }, (_, i) => ({ label: monthKey(monthStart(now, -i)), totals: sumRows([]) }));
+				for (const row of rows) {
+					const d = new Date(row.ts);
+					const i = 12 * (now.getFullYear() - d.getFullYear()) + now.getMonth() - d.getMonth();
+					addUsage(periods[i].totals, row);
+				}
+			} else {
+				periods = dailyTotals(rows, end, mode === 'week' ? weekOffset + 1 : end.getDate());
+				periods[0].today = until === tomorrow;
+			}
+			return { kind: 'analysis', subtitle: label + ' · 自然周期', summary: [{ label, totals: sumRows(rows) }],
+				notes: [localDayKey(since) + ' 至 ' + localDayKey(until - 1)],
+				sections: [{ title: monthly ? '每月明细' : '每日明细', header: monthly ? '月份' : '日期', rows: periods }] };
+		}
 		if (mode === 'provider') {
 			const providers = ranked(rows, r => r.provider || '未知');
 			const models = ranked(rows, r => (r.provider || '未知') + ' / ' + r.model);
@@ -1487,6 +1524,12 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			let options: string[][];
 			if (arg === undefined) options = commands;
 			else if (sub === 'widget') options = widgetOptions;
+			else if (sub === 'month' || sub === 'monthly') {
+				if (arg) return null;
+				const now = new Date();
+				options = sub === 'month' ? [0, -1, -2].map(i => [monthKey(monthStart(now, i)), '自然月'])
+					: [3, 6, 12, 24, 36].map(n => [String(n), '近 ' + n + ' 个月']);
+			}
 			else if (dayCommands.has(sub) || sub === 'upstream') {
 				const days = dayCommands.has(sub);
 				options = [...(selectors.get(sub) ?? [])];
@@ -1506,9 +1549,13 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				ctx.ui.notify('未知用量命令，请查看 /ccusage help', 'warning');
 				return;
 			}
-			const numeric = dayCommands.has(sub) || sub === 'upstream';
+			if (sub === 'month' && parts[1] && (!/^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(parts[1]) || parts[1] > monthKey(new Date()))) {
+				ctx.ui.notify('用法：/ccusage month [YYYY-MM]，不能晚于本月', 'warning');
+				return;
+			}
+			const numeric = dayCommands.has(sub) || sub === 'upstream' || sub === 'monthly';
 			const selected = selectors.get(sub)?.some(([name]) => name === parts[1]);
-			if (parts.length > (numeric || sub === 'widget' ? 2 : 1) ||
+			if (parts.length > (numeric || sub === 'month' || sub === 'widget' ? 2 : 1) ||
 				(numeric && !selected && parts.length === 2 && (!/^[1-9]\d*$/.test(parts[1]) || !Number.isSafeInteger(Number(parts[1]))))) {
 				ctx.ui.notify(numeric ? '用法：/ccusage ' + sub + ' [正整数]' : '参数过多，请查看 /ccusage help', 'warning');
 				return;
@@ -1516,7 +1563,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			if (sub === 'help') {
 				const content = [
 					'/ccusage  用量总览 · 近 30 天',
-					...commands.map(([name, description]) => '  ' + name + (dayCommands.has(name) || name === 'upstream' ? ' [N]' : '') + '  ' + description),
+					...commands.map(([name, description]) => '  ' + name + (dayCommands.has(name) || name === 'upstream' || name === 'monthly' ? ' [N]' : name === 'month' ? ' [YYYY-MM]' : '') + '  ' + description),
 					'/ccusage widget <选项>  当前：' + widgetMode + ' · ' + placement,
 					...widgetOptions.map(([name, description]) => '  ' + name + '  ' + description),
 					'别名：今日 = today · day = daily · up = upstream · ? = help',
