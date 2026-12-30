@@ -54,6 +54,7 @@ function fixture(t, palette = theme) {
 		async run(args = '') { message = undefined; await command.handler(args, ctx); return message?.details; },
 		text: (width = 96) => renderer(message, {}, palette).render(width).join('\n'),
 		plain: () => message.content,
+		complete: prefix => command.getArgumentCompletions(prefix)?.map(item => item.value),
 	};
 }
 
@@ -358,4 +359,23 @@ test('only confirmed mismatches and low cache use warning color, never normal co
 	assert.ok(f.widget().includes('\x1b[33m上游 model→other'));
 	assert.ok(f.widget().includes('\x1b[33m0.0%'));
 	assert.ok(f.widget().includes('\x1b[90m—'));
+});
+
+test('help, full argument replacements, aliases and explicit invalid argument errors', async t => {
+	const f = fixture(t);
+	assert.deepEqual(f.complete('tu'), ['turn']);
+	assert.deepEqual(f.complete('widget d'), ['widget detailed']);
+	assert.deepEqual(f.complete('up 1'), ['up 15']);
+	assert.ok(f.complete('daily ').includes('daily 365'));
+	assert.equal(f.complete('today '), undefined);
+	await f.run('widget compact');
+	await f.run('help');
+	assert.match(f.text(), /daily .*365[\s\S]*当前：compact[\s\S]*detailed/);
+	assert.equal((await f.run('day 3')).days.length, 3);
+	assert.equal((await f.run('今日')).kind, 'today');
+	for (const arg of ['typo', 'daily -1', 'up 0', 'daily 1.5', 'model 7', 'widget off extra']) {
+		assert.equal(await f.run(arg), undefined);
+		assert.match(f.notifications.at(-1), /用法|help/);
+	}
+	assert.match(f.widget(), /本轮/);
 });

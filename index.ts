@@ -5,6 +5,21 @@ import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 
 const WIDGET_KEY = 'ccusage-meter';
 
+const commands = [
+	['turn', '本轮请求、Token、缓存和费用'],
+	['today', '今日按模型和时段汇总'],
+	['daily', '最近 N 天明细（默认 30，上限 365）'],
+	['model', '近 30 天模型分析'],
+	['upstream', '近 30 天上游统计及最近 N 条（默认 15，上限 200）'],
+	['widget', '设置常驻卡片位置和显示模式'],
+	['help', '查看使用帮助'],
+];
+const widgetOptions = [
+	['above', '显示在输入框上方'], ['below', '显示在输入框下方'], ['off', '隐藏卡片'],
+	['compact', '极简 · 单行'], ['standard', '标准 · 会话和今日'], ['detailed', '详细 · 增加本轮和请求数'],
+];
+const aliases = new Map([['今日', 'today'], ['day', 'daily'], ['up', 'upstream'], ['?', 'help']]);
+
 interface UsageFields {
 	input: unknown;
 	output: unknown;
@@ -808,7 +823,7 @@ function renderCard(model: ReportModel, width: number, theme: ThemeLike): string
 	for (const wrapped of wrapPlain(footnote, innerW)) {
 		pushBody(theme.fg('dim', wrapped));
 	}
-	rows.push(bottomFrameBorder('/ccusage today · daily N · model · upstream', outerW, theme));
+	rows.push(bottomFrameBorder('/ccusage help · turn · today · daily N · model · upstream', outerW, theme));
 	return rows;
 }
 
@@ -1265,15 +1280,53 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			if (isReportModel(d)) {
 				return renderCard(d, width, theme);
 			}
-			return String(msg.content ?? '').split('\n');
+			return String(msg.content ?? '').split('\n').flatMap(line => plainWidth(line) <= width ? [line] : wrapPlain(line, width));
 		},
 	}));
 
 	pi.registerCommand('ccusage', {
-		description: 'Token/缓存/费用/上游模型报表：/ccusage [today|daily N|model|upstream N|widget above|below|off]',
+		description: '用量总览、报表和卡片设置 · /ccusage help',
+		getArgumentCompletions(prefix) {
+			const input = prefix.trimStart().toLowerCase().replace(/\s+/g, ' ');
+			const [name, arg, extra] = input.split(' ');
+			const sub = aliases.get(name) ?? name;
+			if (extra !== undefined) return null;
+			let options: string[][];
+			if (arg === undefined) options = commands;
+			else if (sub === 'widget') options = widgetOptions;
+			else if (sub === 'daily' || sub === 'upstream') {
+				const days = sub === 'daily';
+				options = (days ? [7, 14, 30, 90, 365] : [5, 15, 30, 50, 200]).map(n => [String(n), days ? '最近 ' + n + ' 天' : '最近 ' + n + ' 条']);
+			} else return null;
+			const items = options.filter(([word]) => word.startsWith(arg ?? name)).map(([word, description]) => ({
+				value: arg === undefined ? word : name + ' ' + word, label: word, description,
+			}));
+			return items.length ? items : null;
+		},
 		async handler(args, ctx) {
-			const parts = args.trim().split(/\s+/).filter(Boolean);
-			const sub = parts[0]?.toLowerCase() ?? '';
+			const parts = args.trim().toLowerCase().split(/\s+/);
+			const sub = aliases.get(parts[0]) ?? parts[0];
+			if (sub && !commands.some(([name]) => name === sub)) {
+				ctx.ui.notify('未知用量命令，请查看 /ccusage help', 'warning');
+				return;
+			}
+			const numeric = sub === 'daily' || sub === 'upstream';
+			if (parts.length > (numeric || sub === 'widget' ? 2 : 1) ||
+				(numeric && parts.length === 2 && (!/^[1-9]\d*$/.test(parts[1]) || !Number.isSafeInteger(Number(parts[1]))))) {
+				ctx.ui.notify(numeric ? '用法：/ccusage ' + sub + ' [正整数]' : '参数过多，请查看 /ccusage help', 'warning');
+				return;
+			}
+			if (sub === 'help') {
+				const content = [
+					'/ccusage  用量总览 · 近 30 天',
+					...commands.map(([name, description]) => '  ' + name + (name === 'daily' || name === 'upstream' ? ' [N]' : '') + '  ' + description),
+					'/ccusage widget <选项>  当前：' + widgetMode + ' · ' + placement,
+					...widgetOptions.map(([name, description]) => '  ' + name + '  ' + description),
+					'别名：今日 = today · day = daily · up = upstream · ? = help',
+				].join('\n');
+				await pi.sendMessage({ customType: 'ccusage-report', content, display: true }, { triggerTurn: false });
+				return;
+			}
 			if (sub === 'widget') {
 				const p = parts[1]?.toLowerCase();
 				if (p === 'above' || p === 'aboveeditor') placement = 'aboveEditor';
@@ -1304,13 +1357,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				}
 				return;
 			}
-			const days = Number(parts[1]);
-			const mode = sub === 'turn' ? 'turn' : sub === 'today' || sub === '今日' ? 'today'
-				: sub === 'daily' || sub === 'day' ? 'daily'
-				: sub === 'model' ? 'model'
-				: sub === 'upstream' || sub === 'up' ? 'upstream'
-				: 'overview';
-			const report = await buildReport(ctx, mode, Number.isFinite(days) ? days : undefined);
+			const report = await buildReport(ctx, sub || 'overview', parts[1] ? Number(parts[1]) : undefined);
 			await pi.sendMessage({
 				customType: 'ccusage-report',
 				content: renderPlainFallback(report),
