@@ -10,7 +10,7 @@ const theme = {
 	symbols: { box: { topLeft: '╭', topRight: '╮', bottomLeft: '╰', bottomRight: '╯', horizontal: '─', vertical: '│', teeRight: '├', teeLeft: '┤' } },
 };
 
-function fixture(t) {
+function fixture(t, palette = theme) {
 	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ccusage-'));
 	const prev = process.env.PI_CODING_AGENT_DIR;
 	const profile = process.env.OMP_PROFILE;
@@ -32,7 +32,7 @@ function fixture(t) {
 		hasUI: true,
 		sessionManager: { getSessionFile: () => file, getBranch: () => branch },
 		ui: {
-			setWidget(_, factory, opts) { card = factory?.(null, theme); placement = opts?.placement; },
+			setWidget(_, factory, opts) { card = factory?.(null, palette); placement = opts?.placement; },
 			notify(text) { notifications.push(text); },
 		},
 	};
@@ -52,7 +52,7 @@ function fixture(t) {
 		widget: (width = 96) => card?.render(width).join('\n'),
 		placement: () => placement,
 		async run(args = '') { message = undefined; await command.handler(args, ctx); return message?.details; },
-		text: (width = 96) => renderer(message, {}, theme).render(width).join('\n'),
+		text: (width = 96) => renderer(message, {}, palette).render(width).join('\n'),
 		plain: () => message.content,
 	};
 }
@@ -338,4 +338,24 @@ test('narrow cards keep amounts intact and reports respect terminal width', asyn
 		await f.run(cmd);
 		for (const width of widths) fits(f.text(width), width);
 	}
+});
+
+test('only confirmed mismatches and low cache use warning color, never normal costs', async t => {
+	const codes = { warning: 33, success: 32, dim: 90 };
+	const f = fixture(t, { ...theme, fg: (key, s) => codes[key] ? '\x1b[' + codes[key] + 'm' + s + '\x1b[0m' : s });
+	f.branch.push(usage('a', 'one', 9), upstream('one'));
+	await f.event('session_start');
+	assert.ok(f.widget().includes('\x1b[32m上游 model'));
+	assert.ok(f.widget().includes('\x1b[32m90.0%'));
+	for (const cmd of ['today', 'model', 'up', 'daily 1']) {
+		await f.run(cmd);
+		assert.ok(!f.text().includes('\x1b[33m'));
+	}
+	const low = usage('b', 'two', undefined);
+	low.message.usage.cacheRead = 0;
+	f.branch.push(prompt('q'), low, upstream('two', 'other'));
+	await f.run('widget detailed');
+	assert.ok(f.widget().includes('\x1b[33m上游 model→other'));
+	assert.ok(f.widget().includes('\x1b[33m0.0%'));
+	assert.ok(f.widget().includes('\x1b[90m—'));
 });

@@ -442,6 +442,10 @@ function styleCache(theme: ThemeLike, t: Totals): string {
 	return txt;
 }
 
+function styleCost(theme: ThemeLike, value: string): string {
+	return value.trim() === '—' ? theme.fg('dim', value) : value;
+}
+
 function barStr(ratio: number, width: number, theme: ThemeLike): string {
 	if (width <= 0) return '';
 	const r = Number.isFinite(ratio) ? Math.max(0, Math.min(1, ratio)) : 0;
@@ -545,7 +549,7 @@ function renderMetricTable(
 				case 'cache': return padLeftAnsi(styleCache(theme, r.totals), width);
 				case 'cost': {
 					const c = fitPlain(totalCost(r.totals), width, 'right');
-					return r.highlight ? theme.style('accent strong', c) : theme.fg('warning', c);
+					return styleCost(theme, c);
 				}
 				default: return barStr(maxCost > 0 && barField === 'cost' ? r.totals.cost / maxCost : 0, width, theme);
 			}
@@ -580,7 +584,7 @@ function renderModelTable(models: ModelMetric[], knownCost: number, innerW: numb
 				case 'in': return fitPlain(fmtTokens(m.totals.input), width, 'right');
 				case 'out': return fitPlain(fmtTokens(m.totals.output), width, 'right');
 				case 'cache': return padLeftAnsi(styleCache(theme, m.totals), width);
-				case 'cost': return theme.fg('warning', fitPlain(totalCost(m.totals), width, 'right'));
+				case 'cost': return styleCost(theme, fitPlain(totalCost(m.totals), width, 'right'));
 				default: return shareCell(share, width, theme);
 			}
 		});
@@ -596,6 +600,7 @@ function padLeftAnsi(s: string, width: number): string {
 
 function upstreamStatus(o: { requested?: string; reported?: string; source?: string }, theme: ThemeLike): string {
 	if (!o.reported) return theme.fg('dim', o.source ? '未返回' : '未观测');
+	if (!o.requested) return theme.fg('dim', '未知');
 	if (o.reported === o.requested) return theme.fg('success', '一致');
 	return theme.fg('warning', '不一致');
 }
@@ -626,7 +631,7 @@ function renderUpstreamPairTable(pairs: UpstreamPair[], innerW: number, theme: T
 			if (spec.id === 'req') return fitPlain(p.requested ?? '未知', width);
 			if (spec.id === 'reported') return upstreamReportedCell(o, width, theme);
 			if (spec.id === 'count') return fitPlain(String(p.count), width, 'right');
-			if (spec.id === 'cost') return theme.fg('warning', fitPlain(totalCost(p), width, 'right'));
+			if (spec.id === 'cost') return styleCost(theme, fitPlain(totalCost(p), width, 'right'));
 			return padAnsi(upstreamStatus(o, theme), width);
 		});
 		out.push({ text: cells.join(gap) });
@@ -656,7 +661,7 @@ function renderUpstreamRecentTable(recent: UpstreamRecent[], innerW: number, the
 			if (spec.id === 'time') return theme.fg('muted', fitPlain(timeText, width));
 			if (spec.id === 'req') return fitPlain(r.requested ?? '未知', width);
 			if (spec.id === 'reported') return upstreamReportedCell(r, width, theme);
-			if (spec.id === 'cost') return theme.fg('warning', fitPlain(r.cost !== undefined ? fmtCost(r.cost) : '—', width, 'right'));
+			if (spec.id === 'cost') return styleCost(theme, fitPlain(r.cost !== undefined ? fmtCost(r.cost) : '—', width, 'right'));
 			return padAnsi(upstreamStatus(r, theme), width);
 		});
 		out.push({ text: cells.join(gap) });
@@ -780,7 +785,7 @@ function renderCard(model: ReportModel, width: number, theme: ThemeLike): string
 			theme.fg('muted', '捕获 ') + boldOf(theme, String(s.count)),
 			theme.fg('muted', '一致率 ') + rateCell,
 			theme.fg('muted', '不一致 ') + (s.mismatch > 0 ? theme.fg('warning', boldOf(theme, String(s.mismatch))) : theme.fg('dim', String(s.mismatch))),
-			theme.fg('muted', '未返回 ') + (s.missing > 0 ? theme.fg('warning', boldOf(theme, String(s.missing))) : theme.fg('dim', String(s.missing))),
+			theme.fg('muted', '未返回 ') + (theme.fg('dim', String(s.missing))),
 		];
 		const single = segs.join('    ');
 		if (plainWidth(single) <= innerW) pushBody(single);
@@ -1068,7 +1073,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				badgeStyled = theme.fg('warning', badgePlain);
 			} else if (snap.up.reported) {
 				badgePlain = `上游 ${snap.up.reported}`;
-				badgeStyled = theme.fg('success', badgePlain);
+				badgeStyled = theme.fg(snap.up.requested ? 'success' : 'dim', badgePlain);
 			} else {
 				badgePlain = '上游 未返回';
 				badgeStyled = theme.fg('dim', badgePlain);
@@ -1079,7 +1084,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		const metrics: [string, Totals][] = [['会话', snap.s], ['今日', snap.t]];
 		if (detailed || widgetMode === 'compact') metrics.unshift(['本轮', snap.turn]);
 		if (widgetMode === 'compact') {
-			const parts = metrics.map(([label, v]) => label + ' ' + totalCost(v));
+			const parts = metrics.map(([label, v]) => label + ' ' + styleCost(theme, totalCost(v)));
 			const gap = theme.fg('dim', ' │ ');
 			const join = plainWidth(parts.join(gap)) <= width ? gap : ' ';
 			let line = '';
@@ -1088,7 +1093,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				const next = line ? line + join + part : part;
 				if (plainWidth(next) <= width) line = next;
 			}
-			return [line || truncatePlain(parts[0], width)];
+			return [line || truncatePlain('本轮 ' + totalCost(snap.turn), width)];
 		}
 
 		const costs = metrics.map(([, v]) => totalCost(v));
@@ -1097,7 +1102,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			return metrics.map(([label], i) => {
 				const cost = costs[i];
 				if (plainWidth(cost) > width) return truncatePlain(label, width);
-				return fitPlain(label, width - plainWidth(cost)) + cost;
+				return fitPlain(label, width - plainWidth(cost)) + styleCost(theme, cost);
 			});
 		}
 		const title = 'Token 用量';
@@ -1119,7 +1124,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			{ rank: 3, values: metrics.map(([, v]) => '↑ ' + fmtTokens(v.input)) },
 			{ rank: 4, values: metrics.map(([, v]) => '↓ ' + fmtTokens(v.output)) },
 			{ rank: 2, values: metrics.map(([, v]) => theme.fg('muted', '缓存 ') + styleCache(theme, v)) },
-			{ rank: 0, values: costs },
+			{ rank: 0, values: costs.map(cost => styleCost(theme, cost)) },
 		].map(col => ({ ...col, width: maxCellWidth(col.values, 1) }));
 		let remaining = innerW - 4;
 		for (const col of [...columns].sort((a, b) => a.rank - b.rank)) {
