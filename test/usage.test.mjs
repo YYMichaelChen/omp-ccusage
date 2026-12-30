@@ -480,3 +480,30 @@ test('Monday week and leap month windows exclude neighboring dates and retain em
 		assert.match(f.notifications.at(-1), /用法/);
 	}
 });
+
+test('same-clock comparisons exclude later spend; monthly average accounts for fractional days', async t => {
+	t.mock.timers.enable({ apis: ['Date'], now: +new Date(2024, 4, 8, 12) });
+	const f = fixture(t);
+	for (const [day, hour, cost] of [[8, 11, 15], [7, 12, 5], [7, 13, 4], [1, 12, 3], [1, 13, 3]]) {
+		f.branch.push(usage(String(day) + hour, undefined, cost, +new Date(2024, 4, day, hour)));
+	}
+	assert.deepEqual((await f.run('today')).summary.map(r => r.totals.cost), [15, 5]);
+	assert.match(f.text(), /同期费用变化 \+200.0%/);
+	assert.deepEqual((await f.run('week')).summary.map(r => r.totals.cost), [24, 3]);
+	await f.run('month');
+	assert.match(f.plain(), /日均费用 \$4.00 · 预计全月 \$124.00/);
+	assert.match(f.text(), /无基数/);
+	f.branch.push(usage('missing', 'm', undefined));
+	await f.run('month');
+	assert.match(f.plain(), /预计全月 —/);
+});
+
+test('month end compares only overlapping dates, leaving full totals unchanged', async t => {
+	t.mock.timers.enable({ apis: ['Date'], now: +new Date(2024, 2, 31, 12) });
+	const f = fixture(t);
+	f.branch.push(usage('feb', 'a', 2, +new Date(2024, 1, 29, 23)), usage('mar', 'b', 4, +new Date(2024, 2, 29)), usage('last', 'c', 10));
+	assert.deepEqual((await f.run('month')).summary.map(r => r.totals.cost), [14, 4, 2]);
+	assert.match(f.text(), /同期费用变化 \+100.0%/);
+	await f.run('month 2024-02');
+	assert.doesNotMatch(f.plain(), /预计全月|同期/);
+});

@@ -127,7 +127,7 @@ type ReportModel =
 	| Analysis
 	| { kind: 'turn'; subtitle: string; summary: MetricRow[] }
 	| { kind: 'overview' | 'model'; subtitle: string; summary: MetricRow[]; days?: MetricRow[]; models: ModelMetric[]; totalModelCost: number; upstream?: UpstreamSummary }
-	| { kind: 'today'; subtitle: string; summary: MetricRow[]; models: ModelMetric[]; buckets: MetricRow[]; totalModelCost: number }
+	| { kind: 'today'; subtitle: string; summary: MetricRow[]; models: ModelMetric[]; buckets: MetricRow[]; totalModelCost: number; notes?: string[] }
 	| { kind: 'daily'; subtitle: string; summary: MetricRow[]; days: MetricRow[] }
 	| { kind: 'upstream'; subtitle: string; upSummary: UpstreamSummary; recent: UpstreamRecent[] };
 
@@ -433,6 +433,14 @@ function monthStart(now: Date, offset = 0): Date {
 
 function monthKey(date: Date): string {
 	return localDayKey(date.getTime()).slice(0, 7);
+}
+
+function comparison(current: Totals, previous: Totals): string {
+	const difference = current.cost - previous.cost;
+	const change = current.unknownCosts || previous.unknownCosts ? '—'
+		: previous.cost === 0 ? (current.cost ? '无基数' : '持平')
+		: (difference > 0 ? '+' : '') + (100 * difference / previous.cost).toFixed(1) + '%';
+	return '同期费用变化 ' + change + ' · 请求变化 ' + (current.requests > previous.requests ? '+' : '') + (current.requests - previous.requests);
 }
 
 function dailyTotals(rows: UsageRow[], now: Date, days: number): MetricRow[] {
@@ -878,6 +886,7 @@ function renderCard(model: ReportModel, width: number, theme: ThemeLike): string
 		pushTableSection(modelTitle, `${model.kind === 'model' ? `共 ${model.models.length} 个模型` : '按费用排序'} · 总费用 ${totalCost(model.summary[model.summary.length - 1].totals)}`, toLines(renderModelTable(model.models, model.totalModelCost, innerW, theme)));
 	} else if (model.kind === 'today') {
 		pushTableSection(null, '', renderMetricTable(model.summary, innerW, '范围', null, theme));
+		for (const note of model.notes ?? []) for (const line of wrapPlain(note, innerW)) pushBody(line);
 		if (model.models.length > 0) {
 			pushTableSection('模型明细', `共 ${model.models.length} 个模型`, toLines(renderModelTable(model.models, model.totalModelCost, innerW, theme)));
 		}
@@ -974,6 +983,7 @@ function renderPlainFallback(model: ReportModel): string {
 			for (const m of model.models) lines.push(`${m.model}  请求 ${m.totals.requests}  输入 ${fmtTokens(m.totals.input)}  输出 ${fmtTokens(m.totals.output)}  缓存 ${hitRate(m.totals)}  ${totalCost(m.totals)}`);
 		}
 	} else if (model.kind === 'today') {
+		lines.push(...model.notes ?? []);
 		for (const m of model.models) lines.push(`${m.model}  请求 ${m.totals.requests}  ${totalCost(m.totals)}`);
 		for (const r of model.buckets) lines.push(row(r));
 	}
@@ -1359,9 +1369,34 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			: mode === 'month' || mode === 'monthly' ? month.getTime()
 			: startOfLocalDay(now, mode === 'today' ? 0 : dayCommands.has(mode) ? 1 - days : -29);
 		const until = mode === 'month' ? Math.min(tomorrow, monthStart(month, 1).getTime()) : tomorrow;
-		const disk = await readData(sessionsRoot(ctx), since);
+		const compareDays = mode === 'today' ? 1 : mode === 'week' ? 7 : 0;
+		const historical = mode === 'month' && until < tomorrow;
+		const previousStart = compareDays ? startOfLocalDay(new Date(since), -compareDays)
+			: mode === 'month' && !historical ? monthStart(month, -1).getTime() : since;
+		const disk = await readData(sessionsRoot(ctx), previousStart);
 		if (disk.incomplete && ctx.hasUI) ctx.ui.notify('部分会话日志无法读取，统计可能不完整', 'warning');
-		const { rows, obs } = mergeData(branch, disk, since, until);
+		const { rows, obs } = mergeData(branch, disk, since, previousStart < since ? now.getTime() + 1 : until);
+		const comparisonRows: MetricRow[] = [];
+		const notes: string[] = [];
+		if (previousStart < since) {
+			const cutoff = new Date(now);
+			if (compareDays) cutoff.setDate(now.getDate() - compareDays);
+			else cutoff.setMonth(now.getMonth() - 1);
+			// E.g. March 31 vs February: compare only the first 28/29 complete days.
+			const shorter = cutoff.getTime() >= since;
+			const end = shorter ? since : cutoff.getTime() + 1;
+			const previous = sumRows(mergeData(branch, disk, previousStart, end).rows);
+			let current = sumRows(rows);
+			if (shorter) {
+				const daysInPrevious = new Date(since - 1).getDate();
+				const commonEnd = startOfLocalDay(month, daysInPrevious);
+				current = sumRows(rows.filter(r => r.ts < commonEnd));
+				comparisonRows.push({ label: '本月同期', totals: current });
+				notes.push('同期只比较前 ' + daysInPrevious + ' 个完整自然日');
+			} else notes.push('同期截止 ' + String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0'));
+			comparisonRows.push({ label: mode === 'today' ? '昨日同期' : mode === 'week' ? '上周同期' : '上月同期', totals: previous });
+			notes.push(comparison(current, previous));
+		}
 		if (mode === 'week' || mode === 'month' || mode === 'monthly') {
 			const monthly = mode === 'monthly';
 			const label = monthly ? '近 ' + months + ' 个月' : mode === 'week' ? '本周' : monthKey(month);
@@ -1378,8 +1413,16 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				periods = dailyTotals(rows, end, mode === 'week' ? weekOffset + 1 : end.getDate());
 				periods[0].today = until === tomorrow;
 			}
-			return { kind: 'analysis', subtitle: label + ' · 自然周期', summary: [{ label, totals: sumRows(rows) }],
-				notes: [localDayKey(since) + ' 至 ' + localDayKey(until - 1)],
+			const totals = sumRows(rows);
+			if (mode === 'month') {
+				const length = new Date(monthStart(month, 1).getTime() - 1).getDate();
+				const elapsed = historical ? length : now.getDate() - 1 + (now.getTime() - todayStart) / (tomorrow - todayStart);
+				const reliable = elapsed > 0 && !totals.unknownCosts && !disk.incomplete;
+				const daily = reliable ? totals.cost / elapsed : undefined;
+				notes.push('日均费用 ' + (daily === undefined ? '—' : fmtCost(daily)) + (historical ? '' : ' · 预计全月 ' + (daily === undefined ? '—' : fmtCost(daily * length))));
+			}
+			return { kind: 'analysis', subtitle: label + ' · 自然周期', summary: [{ label, totals }, ...comparisonRows],
+				notes: [localDayKey(since) + ' 至 ' + localDayKey(until - 1), ...notes],
 				sections: [{ title: monthly ? '每月明细' : '每日明细', header: monthly ? '月份' : '日期', rows: periods }] };
 		}
 		if (mode === 'provider') {
@@ -1448,7 +1491,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			return {
 				kind: 'today',
 				subtitle: localDayKey(todayStart),
-				summary: [{ label: '今日合计', totals: todayTotal, highlight: true }],
+				summary: [{ label: '今日合计', totals: todayTotal, highlight: true }, ...comparisonRows], notes,
 				models,
 				buckets: bucketRows,
 				totalModelCost: todayTotal.cost,
