@@ -189,20 +189,20 @@ function parseSessionLine(data: SessionData, line: string, file: string): void {
 }
 
 // Branch entries come first: a write to disk may still be pending.
-function mergeData(branch: SessionData, disk: SessionData, since: number): SessionData {
+function mergeData(branch: SessionData, disk: SessionData, since: number, until = Infinity): SessionData {
 	const responses = new Set<string>();
 	const entries = new Set<string>();
 	const rows: UsageRow[] = [];
 	const observations = new Map<string, ObsRow>();
 	for (const source of [branch, disk]) {
 		for (const r of source.rows) {
-			if (r.ts < since || (r.responseId && responses.has(r.responseId)) || (r.entryId && entries.has(r.entryId))) continue;
+			if (r.ts < since || r.ts >= until || (r.responseId && responses.has(r.responseId)) || (r.entryId && entries.has(r.entryId))) continue;
 			if (r.responseId) responses.add(r.responseId);
 			if (r.entryId) entries.add(r.entryId);
 			rows.push(r);
 		}
 		for (const o of source.obs) {
-			if (o.ts >= since && !observations.has(o.responseId)) observations.set(o.responseId, o);
+			if (o.ts >= since && o.ts < until && !observations.has(o.responseId)) observations.set(o.responseId, o);
 		}
 	}
 	return { rows, obs: [...observations.values()] };
@@ -288,8 +288,24 @@ function localDayKey(ts: number): string {
 	return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-function startOfLocalDay(d: Date): number {
-	return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+function startOfLocalDay(d: Date, offset = 0): number {
+	return new Date(d.getFullYear(), d.getMonth(), d.getDate() + offset).getTime();
+}
+
+function dailyTotals(rows: UsageRow[], now: Date, days: number): MetricRow[] {
+	const totals = new Map<string, Totals>();
+	const result: MetricRow[] = [];
+	for (let i = 0; i < days; i++) {
+		const label = localDayKey(startOfLocalDay(now, -i));
+		const day = sumRows([]);
+		totals.set(label, day);
+		result.push({ label, totals: day, today: i === 0 });
+	}
+	for (const row of rows) {
+		const day = totals.get(localDayKey(row.ts));
+		if (day) addUsage(day, row.usage);
+	}
+	return result;
 }
 
 const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
@@ -854,7 +870,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			cachedToday = readData(ctx, midnight);
 			lastTodayScan = now;
 		}
-		return mergeData(branch, cachedToday, midnight).rows;
+		return mergeData(branch, cachedToday, midnight, startOfLocalDay(new Date(now), 1)).rows;
 	}
 
 	function latestUpstream(ctx: ExtensionContext): { requested?: string; reported?: string } | undefined {
@@ -965,7 +981,8 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		const now = new Date();
 		const todayStart = startOfLocalDay(now);
 		const branch = branchData(ctx);
-		const collect = (since: number) => mergeData(branch, readData(ctx, since), since);
+		const tomorrow = startOfLocalDay(now, 1);
+		const collect = (since: number) => mergeData(branch, readData(ctx, since), since, tomorrow);
 		const groupBy = (rows: UsageRow[], keyFn: (r: UsageRow) => string) => {
 			const map = new Map<string, UsageRow[]>();
 			for (const r of rows) {
@@ -984,15 +1001,12 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		if (mode === 'today') {
 			const { rows } = collect(todayStart);
 			const models = sortModels(rows);
-			const buckets = groupBy(rows, (r) => {
-				const d = new Date(r.ts);
-				return String(new Date(d.getFullYear(), d.getMonth(), d.getDate(), Math.floor(d.getHours() / 5) * 5).getTime());
-			});
+			const buckets = groupBy(rows, (r) => String(Math.floor(new Date(r.ts).getHours() / 5) * 5));
 			const bucketRows: MetricRow[] = [...buckets.entries()]
 				.sort((a, b) => Number(a[0]) - Number(b[0]))
 				.map(([b, rs]) => {
-					const startH = new Date(Number(b)).getHours();
-					const label = `${String(startH).padStart(2, '0')}:00-${String((startH + 5) % 24).padStart(2, '0')}:00`;
+					const end = Math.min(Number(b) + 5, 24);
+					const label = `${b.padStart(2, '0')}:00-${String(end).padStart(2, '0')}:00`;
 					return { label, totals: sumRows(rs) };
 				});
 			const todayTotal = sumRows(rows);
@@ -1008,7 +1022,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 
 		if (mode === 'upstream') {
 			const limit = daysArg && daysArg > 0 ? Math.min(Math.floor(daysArg), 200) : 15;
-			const windowStart = todayStart - 29 * 86_400_000;
+			const windowStart = startOfLocalDay(now, -29);
 			const { obs, rows } = collect(windowStart);
 			obs.sort((a, b) => b.ts - a.ts);
 			const upSummary = buildUpstreamSummary(obs, rows);
@@ -1028,11 +1042,9 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		}
 
 		if (mode === 'daily') {
-			const days = daysArg && daysArg > 0 ? Math.min(Math.floor(daysArg), 365) : 30;
-			const { rows } = collect(todayStart - (days - 1) * 86_400_000);
-			const dayRows: MetricRow[] = [...groupBy(rows, (r) => localDayKey(r.ts)).entries()]
-				.sort((a, b) => b[0].localeCompare(a[0]))
-				.map(([k, rs]) => ({ label: k, totals: sumRows(rs) }));
+			const days = daysArg && daysArg >= 1 ? Math.min(Math.floor(daysArg), 365) : 30;
+			const { rows } = collect(startOfLocalDay(now, 1 - days));
+			const dayRows = dailyTotals(rows, now, days);
 			return {
 				kind: 'daily',
 				subtitle: `近 ${days} 天`,
@@ -1041,12 +1053,14 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			};
 		}
 
-		const windowStart = todayStart - 29 * 86_400_000;
+		const windowStart = startOfLocalDay(now, -29);
 		const { rows, obs } = collect(windowStart);
+		const yesterday = startOfLocalDay(now, -1);
+		const week = startOfLocalDay(now, -6);
 		const summary: MetricRow[] = [
 			{ label: '今日', totals: sumRows(rows.filter((r) => r.ts >= todayStart)), highlight: true, today: true },
-			{ label: '昨日', totals: sumRows(rows.filter((r) => r.ts >= todayStart - 86_400_000 && r.ts < todayStart)) },
-			{ label: '近 7 天', totals: sumRows(rows.filter((r) => r.ts >= todayStart - 6 * 86_400_000)) },
+			{ label: '昨日', totals: sumRows(rows.filter((r) => r.ts >= yesterday && r.ts < todayStart)) },
+			{ label: '近 7 天', totals: sumRows(rows.filter((r) => r.ts >= week)) },
 			{ label: '近 30 天', totals: sumRows(rows), highlight: true },
 		];
 		const sortedModels = sortModels(rows);
@@ -1055,9 +1069,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		if (mode === 'model') {
 			return { kind: 'model', subtitle: '模型分析', summary, models: sortedModels, totalModelCost };
 		}
-		const dayRows: MetricRow[] = [...groupBy(rows.filter((r) => r.ts >= todayStart - 13 * 86_400_000), (r) => localDayKey(r.ts)).entries()]
-			.sort((a, b) => b[0].localeCompare(a[0]))
-			.map(([k, rs]) => ({ label: k, totals: sumRows(rs), today: k === localDayKey(todayStart) }));
+		const dayRows = dailyTotals(rows, now, 14);
 		const upstream = buildUpstreamSummary(obs, rows);
 		return { kind: 'overview', subtitle: '总览 · 近 30 天', summary, days: dayRows, models: sortedModels.slice(0, 10), totalModelCost, ...(upstream.count > 0 ? { upstream } : {}) };
 	}

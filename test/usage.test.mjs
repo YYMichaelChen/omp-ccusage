@@ -107,3 +107,31 @@ test('unknown cost keeps tokens, distinct anonymous requests and real zero price
 	await f.run('today');
 	assert.match(f.plain(), /今日合计.*  \$0\.00/);
 });
+
+for (const [day, hours] of [['2024-03-10', 23], ['2024-11-03', 25]]) {
+	test(`calendar boundaries across a ${hours}-hour day`, async t => {
+		const prev = process.env.TZ;
+		process.env.TZ = 'America/New_York';
+		t.after(() => { if (prev === undefined) delete process.env.TZ; else process.env.TZ = prev; });
+		const start = new Date(day + 'T00:00:00');
+		const next = new Date(start);
+		next.setDate(start.getDate() + 1);
+		assert.equal((+next - +start) / 3600000, hours);
+		t.mock.timers.enable({ apis: ['Date'], now: +next + 1000 });
+		const f = fixture(t);
+		f.branch.push(...[+start - 1, +start, +next - 1, +next].map((ts, i) => usage(String(i), undefined, 1, ts)));
+		assert.equal((await f.run()).summary[1].totals.requests, 2);
+		assert.deepEqual((await f.run('daily 2')).days.map(d => d.totals.requests), [1, 2]);
+	});
+}
+
+test('year boundary, empty dates and last bucket stop at midnight', async t => {
+	const now = new Date(2024, 0, 1, 23, 59, 59).getTime();
+	t.mock.timers.enable({ apis: ['Date'], now });
+	const f = fixture(t);
+	f.branch.push(usage('a', undefined, 4, now), usage('b', undefined, 9, now + 1000));
+	assert.deepEqual((await f.run('daily 2')).days.map(d => [d.label, d.totals.cost]), [['2024-01-01', 4], ['2023-12-31', 0]]);
+	assert.deepEqual((await f.run('today')).buckets.map(b => b.label), ['20:00-24:00']);
+	assert.equal((await f.run()).days.length, 14);
+	assert.equal((await f.run('daily 500')).days.length, 365);
+});
