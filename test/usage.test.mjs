@@ -442,3 +442,18 @@ test('session analysis separates pre-prompt costs, aggregates retries and ranks 
 	assert.deepEqual(rank.sections[0].rows.map(x => x.totals.cost), [23, 14]);
 	assert.match(f.text(), /other/);
 });
+
+test('same model across providers splits by recorded provider and preserves unpriced usage', async t => {
+	const f = fixture(t);
+	const a = usage('a', 'a', 2);
+	const b = usage('b', 'b', 5);
+	a.message.provider = 'local';
+	b.message.provider = 'cloud';
+	fs.writeFileSync(f.file, lines(a, b));
+	f.branch.push(a, usage('c', 'c', undefined));
+	const report = await f.run('provider 7');
+	assert.deepEqual(report.sections[0].rows.map(x => [x.label, x.totals.cost]), [['cloud', 5], ['local', 2], ['未知', 0]]);
+	assert.equal(report.summary[0].totals.requests, 3);
+	assert.match(f.text(), /cloud \/ model/);
+	assert.match(f.plain(), /未知 \/ model.*—/);
+});

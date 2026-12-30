@@ -10,6 +10,7 @@ const commands = [
 	['today', '今日按模型和时段汇总'],
 	['daily', '最近 N 天明细（默认 30，上限 365）'],
 	['model', '近 30 天模型分析'],
+	['provider', '服务商费用及分模型明细 · 默认近 30 天'],
 	['project', '项目费用排名 · current 仅看当前项目'],
 	['session', '当前分支会话分析与单轮费用'],
 	['sessions', '高消耗会话排名 · 默认近 30 天'],
@@ -17,7 +18,7 @@ const commands = [
 	['widget', '设置常驻卡片位置和显示模式'],
 	['help', '查看使用帮助'],
 ];
-const dayCommands = new Set(['daily', 'project', 'sessions']);
+const dayCommands = new Set(['daily', 'project', 'sessions', 'provider']);
 const selectors = new Map<string, string[][]>([
 	['project', [['current', '当前项目近 30 天']]],
 ]);
@@ -37,6 +38,7 @@ interface UsageFields {
 }
 
 interface UsageRow {
+	provider?: string;
 	turn?: number;
 	origin?: Origin;
 	requests?: number;
@@ -290,6 +292,7 @@ function collectEntry(data: SessionData, o: unknown, file: string): void {
 		cost: 'cost' in u ? u.cost : undefined,
 	}, 'responseId' in m ? m.responseId : undefined);
 	if (o.type === 'model_usage') row.auxiliary = true;
+	if ('provider' in m && typeof m.provider === 'string') row.provider = m.provider.trim().replace(/[\x00-\x1f\x7f]/g, '');
 	row.origin = data.origin;
 	row.entryId = entryId;
 	data.rows.push(row);
@@ -1342,6 +1345,12 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		const disk = await readData(sessionsRoot(ctx), since);
 		if (disk.incomplete && ctx.hasUI) ctx.ui.notify('部分会话日志无法读取，统计可能不完整', 'warning');
 		const { rows, obs } = mergeData(branch, disk, since, tomorrow);
+		if (mode === 'provider') {
+			const providers = ranked(rows, r => r.provider || '未知');
+			const models = ranked(rows, r => (r.provider || '未知') + ' / ' + r.model);
+			return { kind: 'analysis', subtitle: '服务商 · 近 ' + days + ' 天', summary: [{ label: '合计', totals: sumRows(rows) }], notes: [],
+				sections: [{ title: '服务商费用排名', header: '服务商', rows: providers }, { title: '同名模型按服务商拆分', header: '服务商 / 模型', rows: models }] };
+		}
 		if (mode === 'sessions') {
 			const origins = new Map<string, Origin>();
 			const sessions = ranked(rows, r => {
