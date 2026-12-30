@@ -873,24 +873,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		return mergeData(branch, cachedToday, midnight, startOfLocalDay(new Date(now), 1)).rows;
 	}
 
-	function latestUpstream(ctx: ExtensionContext): { requested?: string; reported?: string } | undefined {
-		const branch = ctx.sessionManager.getBranch();
-		for (let i = branch.length - 1; i >= 0; --i) {
-			const e = branch[i];
-			if (e.type !== 'custom' || e.customType !== 'upstream-model') continue;
-			const d = e.data as { requested?: unknown; reported?: unknown } | undefined;
-			if (typeof d !== 'object' || d === null) continue;
-			return {
-				...(typeof d.requested === 'string' ? { requested: d.requested } : {}),
-				...(typeof d.reported === 'string' ? { reported: d.reported } : {}),
-			};
-		}
-		let best: ObsRow | undefined;
-		for (const o of cachedToday.obs) if (!best || o.ts > best.ts) best = o;
-		return best;
-	}
-
-	function buildWidgetCard(snap: { s: Totals; t: Totals; up?: { requested?: string; reported?: string } }, width: number, theme: ThemeLike): string[] {
+	function buildWidgetCard(snap: { s: Totals; t: Totals; up?: ObsRow }, width: number, theme: ThemeLike): string[] {
 		const outerW = Math.max(36, width - 1);
 		const innerW = outerW - 6;
 		const b = theme.symbols.box;
@@ -969,7 +952,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		const branch = branchData(ctx);
 		const s = sumRows(branch.rows);
 		const t = sumRows(todayRows(ctx, branch, force));
-		const up = latestUpstream(ctx);
+		const up = branch.obs.at(-1);
 		const snap = { s, t, ...(up ? { up } : {}) };
 		const factory = (_ui: unknown, theme: unknown) => ({
 			render: (width: number) => buildWidgetCard(snap, width, theme as ThemeLike),

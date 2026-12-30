@@ -135,3 +135,21 @@ test('year boundary, empty dates and last bucket stop at midnight', async t => {
 	assert.equal((await f.run()).days.length, 14);
 	assert.equal((await f.run('daily 500')).days.length, 365);
 });
+
+test('switching to a branch without captures hides the badge but keeps global history', async t => {
+	const f = fixture(t);
+	fs.writeFileSync(f.file, lines(upstream('old', 'unrelated')));
+	f.branch.push(upstream('a'), upstream('b', 'actual'));
+	await f.event('session_start');
+	assert.match(f.widget(), /上游 model→actual/);
+	f.branch.length = 0;
+	await f.event('session_switch');
+	assert.doesNotMatch(f.widget(), /上游/);
+	assert.equal((await f.run('up')).recent[0].reported, 'unrelated');
+	f.branch.push(upstream('c'));
+	await f.event('session_branch');
+	assert.match(f.widget(), /上游 model/);
+	f.branch.length = 0;
+	await f.event('session_clear');
+	assert.doesNotMatch(f.widget(), /上游/);
+});
