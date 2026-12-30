@@ -90,6 +90,8 @@ omp plugin link <本地仓库路径>
 | `/ccusage widget below` | 把常驻用量卡片移到输入框下方 |
 | `/ccusage widget off` | 隐藏常驻用量卡片 |
 
+`widget above`、`widget below` 和 `widget off` 会保存到当前 omp 配置目录的 `ccusage.json`（默认 `~/.omp/agent/ccusage.json`），重启或 `/reload` 后继续生效。仅保存显示位置或隐藏状态。配置损坏时回退到输入框上方；保存失败时本次设置仍生效，并显示提示。
+
 卡片全部在本地执行，**不消耗 LLM 调用、不消耗 Token**。
 
 ## 统计口径

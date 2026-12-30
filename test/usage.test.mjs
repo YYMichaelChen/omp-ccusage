@@ -13,8 +13,11 @@ const theme = {
 function fixture(t) {
 	const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ccusage-'));
 	const prev = process.env.PI_CODING_AGENT_DIR;
+	const profile = process.env.OMP_PROFILE;
+	delete process.env.OMP_PROFILE;
 	process.env.PI_CODING_AGENT_DIR = home;
 	t.after(() => {
+		if (profile !== undefined) process.env.OMP_PROFILE = profile;
 		if (prev === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = prev;
 		fs.rmSync(home, { recursive: true, force: true });
@@ -203,4 +206,39 @@ test('a stale async scan cannot overwrite a branch change or a hidden card', asy
 	await f.run('widget off');
 	await switching;
 	assert.equal(f.widget(), undefined);
+});
+
+test('widget settings persist across reload, invalid commands leave the last choice intact', async t => {
+	const f = fixture(t);
+	for (const [option, expected] of [['below', 'belowEditor'], ['off', undefined], ['above', 'aboveEditor']]) {
+		await f.run('widget ' + option);
+		await f.run('widget wrong');
+		assert.match(f.notifications.at(-1), /用法/);
+		f.load();
+		await f.event('session_start');
+		assert.equal(f.placement(), expected);
+		if (!expected) {
+			await f.event('turn_end');
+			assert.equal(f.widget(), undefined);
+		} else assert.match(f.widget(), /Token 用量/);
+	}
+});
+
+test('bad preferences recover without overwriting the file; write failure keeps live choice', async t => {
+	const f = fixture(t);
+	const config = path.join(f.home, 'ccusage.json');
+	for (const invalid of ['{', '{"placement":"side"}']) {
+		fs.writeFileSync(config, invalid);
+		f.load();
+		await f.event('session_start');
+		assert.equal(f.placement(), 'aboveEditor');
+		assert.match(f.notifications.at(-1), /无法读取/);
+		assert.equal(fs.readFileSync(config, 'utf8'), invalid);
+	}
+	fs.unlinkSync(config);
+	fs.mkdirSync(config);
+	await f.run('widget below');
+	assert.equal(f.placement(), 'belowEditor');
+	assert.ok(f.notifications.some(text => text.includes('仅本次生效')));
+	assert.deepEqual(fs.readdirSync(f.home).sort(), ['ccusage.json', 'sessions']);
 });

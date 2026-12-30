@@ -863,7 +863,22 @@ function isReportModel(v: unknown): v is ReportModel {
 
 export default function ccusageMeter(pi: ExtensionAPI) {
 	const cache = new Map<string, FileCache>();
+	const profile = process.env.OMP_PROFILE;
+	const agentDir = profile && path.basename(profile) === profile && profile !== '..' && profile !== '.'
+		? path.join(os.homedir(), '.omp', 'profiles', profile, 'agent')
+		: process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.omp', 'agent');
+	const preferences = path.join(agentDir, 'ccusage.json');
 	let placement: Placement = 'aboveEditor';
+	let preferenceWarning = false;
+	try {
+		const saved: unknown = JSON.parse(fs.readFileSync(preferences, 'utf8'));
+		if (saved && typeof saved === 'object' && 'placement' in saved &&
+			(saved.placement === 'aboveEditor' || saved.placement === 'belowEditor' || saved.placement === 'off')) {
+			placement = saved.placement;
+		} else preferenceWarning = true;
+	} catch (error) {
+		preferenceWarning = (error as NodeJS.ErrnoException).code !== 'ENOENT';
+	}
 	let generation = 0;
 	let todayCache: { root: string; midnight: number; scanned: number; data: SessionData } | undefined;
 	let pending: { root: string; since: number; promise: Promise<SessionData> } | undefined;
@@ -886,7 +901,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 	function sessionsRoot(ctx: ExtensionContext): string {
 		const f = ctx.sessionManager.getSessionFile();
 		if (f) return path.dirname(path.dirname(path.resolve(f)));
-		return path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.omp', 'agent'), 'sessions');
+		return path.join(agentDir, 'sessions');
 	}
 
 	async function scan(root: string, since: number): Promise<SessionData> {
@@ -1150,6 +1165,20 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				if (p === 'above' || p === 'aboveeditor') placement = 'aboveEditor';
 				else if (p === 'below' || p === 'beloweditor') placement = 'belowEditor';
 				else if (p === 'off') placement = 'off';
+				else {
+					ctx.ui.notify('用法：/ccusage widget above | below | off', 'warning');
+					return;
+				}
+				const temp = `${preferences}.${process.pid}.tmp`;
+				try {
+					fs.mkdirSync(agentDir, { recursive: true });
+					fs.writeFileSync(temp, JSON.stringify({ placement }) + '\n', { mode: 0o600 });
+					fs.renameSync(temp, preferences);
+					preferenceWarning = false;
+				} catch {
+					try { fs.unlinkSync(temp); } catch { /* no writable temporary file */ }
+					ctx.ui.notify('用量卡片设置仅本次生效，无法保存到 ' + preferences, 'warning');
+				}
 				if (placement === 'off') {
 					generation++;
 					if (ctx.hasUI) ctx.ui.setWidget(WIDGET_KEY, undefined);
@@ -1183,7 +1212,13 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		cursor = undefined;
 		return refresh(ctx, true);
 	};
-	pi.on('session_start', resetBranch);
+	pi.on('session_start', (event, ctx) => {
+		if (preferenceWarning && ctx.hasUI) {
+			ctx.ui.notify('无法读取 ccusage.json，已使用默认卡片位置', 'warning');
+			preferenceWarning = false;
+		}
+		return resetBranch(event, ctx);
+	});
 	pi.on('session_switch', resetBranch);
 	pi.on('session_clear', resetBranch);
 	pi.on('session_branch', resetBranch);
