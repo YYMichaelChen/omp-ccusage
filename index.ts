@@ -17,7 +17,8 @@ interface UsageRow {
 	ts: number;
 	model: string;
 	responseId?: string;
-	usage: { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number };
+	entryId?: string;
+	usage: { input: number; output: number; cacheRead: number; cacheWrite: number; cost?: number };
 }
 
 interface ObsRow {
@@ -34,6 +35,7 @@ interface UpstreamPair {
 	source?: string;
 	count: number;
 	cost: number;
+	unknownCosts?: number;
 }
 
 interface UpstreamRecent {
@@ -54,6 +56,7 @@ interface UpstreamSummary {
 }
 
 interface Totals {
+	unknownCosts?: number;
 	requests: number;
 	input: number;
 	output: number;
@@ -119,11 +122,8 @@ function toNum(v: unknown): number {
 
 function toUsageRow(ts: number, model: unknown, u: UsageFields, responseId?: unknown): UsageRow {
 	const rawCost = u.cost;
-	const cost = typeof rawCost === 'number'
-		? rawCost
-		: rawCost !== null && typeof rawCost === 'object' && 'total' in rawCost
-			? toNum(rawCost.total)
-			: 0;
+	const value = rawCost && typeof rawCost === 'object' && 'total' in rawCost ? rawCost.total : rawCost;
+	const cost = typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 	return {
 		ts,
 		model: typeof model === 'string' && model.length > 0 ? model : 'unknown',
@@ -139,7 +139,7 @@ function toUsageRow(ts: number, model: unknown, u: UsageFields, responseId?: unk
 }
 
 function toObsRow(ts: number, data: unknown): ObsRow | undefined {
-	if (typeof data !== 'object' || data === null || !('responseId' in data) || typeof data.responseId !== 'string' || !Number.isFinite(ts)) return undefined;
+	if (typeof data !== 'object' || data === null || !('responseId' in data) || typeof data.responseId !== 'string' || !data.responseId || !Number.isFinite(ts)) return undefined;
 	const pick = (k: string): string | undefined => k in data && typeof Reflect.get(data, k) === 'string' ? String(Reflect.get(data, k)) : undefined;
 	const requested = pick('requested');
 	const reported = pick('reported');
@@ -153,38 +153,59 @@ function toObsRow(ts: number, data: unknown): ObsRow | undefined {
 	};
 }
 
-function parseSessionLine(line: string): { row?: UsageRow; obs?: ObsRow } {
-	const hasUpstream = line.includes('"upstream-model"');
-	const hasAssistant = line.includes('"assistant"') && line.includes('"usage"');
-	if (!hasUpstream && !hasAssistant) return {};
-	try {
-		const o: unknown = JSON.parse(line);
-		if (typeof o !== 'object' || o === null || !('type' in o)) return {};
-		if (hasUpstream && o.type === 'custom' && 'customType' in o && o.customType === 'upstream-model' && 'data' in o) {
-			const tsRaw = 'timestamp' in o ? o.timestamp : undefined;
-			const ts = typeof tsRaw === 'string' ? Date.parse(tsRaw) : typeof tsRaw === 'number' ? tsRaw : NaN;
-			const obs = toObsRow(ts, o.data);
-			return obs ? { obs } : {};
-		}
-		if (!hasAssistant || o.type !== 'message' || !('message' in o)) return {};
-		const m = o.message;
-		if (typeof m !== 'object' || m === null || !('role' in m) || m.role !== 'assistant' || !('usage' in m)) return {};
-		const u = m.usage;
-		if (typeof u !== 'object' || u === null || !('input' in u) || !('output' in u) || !('cost' in u)) return {};
-		const tsRaw = 'timestamp' in m ? m.timestamp : undefined;
-		const ts = typeof tsRaw === 'number' ? tsRaw : 'timestamp' in o && typeof o.timestamp === 'string' ? Date.parse(o.timestamp) : NaN;
-		if (!Number.isFinite(ts)) return {};
-		const row = toUsageRow(ts, 'model' in m ? m.model : undefined, {
-			input: u.input,
-			output: u.output,
-			cacheRead: 'cacheRead' in u ? u.cacheRead : 0,
-			cacheWrite: 'cacheWrite' in u ? u.cacheWrite : 0,
-			cost: u.cost,
-		}, 'responseId' in m ? m.responseId : undefined);
-		return { row };
-	} catch {
-		return {};
+interface SessionData { rows: UsageRow[]; obs: ObsRow[] }
+
+function collectEntry(data: SessionData, o: unknown, file: string): void {
+	if (!o || typeof o !== 'object' || !('type' in o)) return;
+	const timestamp = 'timestamp' in o ? o.timestamp : undefined;
+	const entryTs = typeof timestamp === 'string' ? Date.parse(timestamp) : typeof timestamp === 'number' ? timestamp : NaN;
+	if (o.type === 'custom' && 'customType' in o && o.customType === 'upstream-model' && 'data' in o) {
+		const obs = toObsRow(entryTs, o.data);
+		if (obs) data.obs.push(obs);
+		return;
 	}
+	if (o.type !== 'message' || !('message' in o)) return;
+	const m = o.message;
+	if (!m || typeof m !== 'object' || !('role' in m) || m.role !== 'assistant' || !('usage' in m)) return;
+	const u = m.usage;
+	if (!u || typeof u !== 'object' || !('input' in u) || !('output' in u)) return;
+	const ts = 'timestamp' in m && typeof m.timestamp === 'number' ? m.timestamp : entryTs;
+	if (!Number.isFinite(ts)) return;
+	const row = toUsageRow(ts, 'model' in m ? m.model : undefined, {
+		input: u.input, output: u.output,
+		cacheRead: 'cacheRead' in u ? u.cacheRead : 0,
+		cacheWrite: 'cacheWrite' in u ? u.cacheWrite : 0,
+		cost: 'cost' in u ? u.cost : undefined,
+	}, 'responseId' in m ? m.responseId : undefined);
+	if ('id' in o && typeof o.id === 'string' && o.id) row.entryId = file + '\0' + o.id;
+	data.rows.push(row);
+}
+
+function parseSessionLine(data: SessionData, line: string, file: string): void {
+	if (!line.includes('"upstream-model"') && !(line.includes('"assistant"') && line.includes('"usage"'))) return;
+	let entry: unknown;
+	try { entry = JSON.parse(line); } catch { return; }
+	collectEntry(data, entry, file);
+}
+
+// Branch entries come first: a write to disk may still be pending.
+function mergeData(branch: SessionData, disk: SessionData, since: number): SessionData {
+	const responses = new Set<string>();
+	const entries = new Set<string>();
+	const rows: UsageRow[] = [];
+	const observations = new Map<string, ObsRow>();
+	for (const source of [branch, disk]) {
+		for (const r of source.rows) {
+			if (r.ts < since || (r.responseId && responses.has(r.responseId)) || (r.entryId && entries.has(r.entryId))) continue;
+			if (r.responseId) responses.add(r.responseId);
+			if (r.entryId) entries.add(r.entryId);
+			rows.push(r);
+		}
+		for (const o of source.obs) {
+			if (o.ts >= since && !observations.has(o.responseId)) observations.set(o.responseId, o);
+		}
+	}
+	return { rows, obs: [...observations.values()] };
 }
 
 function upstreamRate(matched: number, count: number): string {
@@ -206,10 +227,11 @@ function buildUpstreamSummary(obs: ObsRow[], rows: UsageRow[]): UpstreamSummary 
 		} else missing += 1;
 
 		const key = `${o.requested ?? ''}\u0000${o.reported ?? ''}\u0000${o.reported ? '' : (o.source ?? '')}`;
-		const p = pairMap.get(key) ?? { requested: o.requested, reported: o.reported, source: o.source, count: 0, cost: 0 };
+		const p: UpstreamPair = pairMap.get(key) ?? { requested: o.requested, reported: o.reported, source: o.source, count: 0, cost: 0 };
 		p.count += 1;
-		const u = usageByResp.get(o.responseId);
-		if (u) p.cost += u.cost;
+		const cost = usageByResp.get(o.responseId)?.cost;
+		if (cost === undefined) p.unknownCosts = (p.unknownCosts ?? 0) + 1;
+		else p.cost += cost;
 		pairMap.set(key, p);
 	}
 	const pairs = [...pairMap.values()].sort((a, b) => b.count - a.count || b.cost - a.cost);
@@ -222,7 +244,8 @@ function addUsage(t: Totals, u: UsageRow['usage']): void {
 	t.output += u.output;
 	t.cacheRead += u.cacheRead;
 	t.cacheWrite += u.cacheWrite;
-	t.cost += u.cost;
+	if (u.cost === undefined) t.unknownCosts = (t.unknownCosts ?? 0) + 1;
+	else t.cost += u.cost;
 }
 
 function sumRows(rows: UsageRow[]): Totals {
@@ -252,6 +275,11 @@ function fmtCost(n: number): string {
 	if (n === 0) return '$0.00';
 	if (n < 0.01) return '$' + n.toFixed(4);
 	return '$' + n.toFixed(2);
+}
+
+function totalCost(t: Totals | UpstreamPair): string {
+	if (!t.unknownCosts) return fmtCost(t.cost);
+	return t.unknownCosts === ('requests' in t ? t.requests : t.count) ? '—' : '≥' + fmtCost(t.cost);
 }
 
 function localDayKey(ts: number): string {
@@ -436,7 +464,7 @@ function renderMetricTable(
 		{ id: 'in', header: '输入', w: 10, min: maxCellWidth(rows.map((r) => fmtTokens(r.totals.input)), 4), align: 'right', flex: 1, priority: 2 },
 		{ id: 'out', header: '输出', w: 9, min: maxCellWidth(rows.map((r) => fmtTokens(r.totals.output)), 4), align: 'right', flex: 1, priority: 4 },
 		{ id: 'cache', header: '缓存', w: 8, min: maxCellWidth(rows.map((r) => hitRate(r.totals)), 4), align: 'right', flex: 1, priority: 3 },
-		{ id: 'cost', header: '费用', w: 10, min: maxCellWidth(rows.map((r) => fmtCost(r.totals.cost)), 5), align: 'right', flex: 1, priority: 1 },
+		{ id: 'cost', header: '费用', w: 10, min: maxCellWidth(rows.map((r) => totalCost(r.totals)), 5), align: 'right', flex: 1, priority: 1 },
 	];
 	if (barField) {
 		specs.push({ id: 'bar', header: '费用趋势', w: 16, min: 10, align: 'left', flex: 2, max: 30, priority: 6 });
@@ -461,7 +489,7 @@ function renderMetricTable(
 				case 'out': return fitPlain(fmtTokens(r.totals.output), width, 'right');
 				case 'cache': return padLeftAnsi(styleCache(theme, r.totals), width);
 				case 'cost': {
-					const c = fitPlain(fmtCost(r.totals.cost), width, 'right');
+					const c = fitPlain(totalCost(r.totals), width, 'right');
 					return r.highlight ? theme.style('accent strong', c) : theme.fg('warning', c);
 				}
 				default: return barStr(maxCost > 0 && barField === 'cost' ? r.totals.cost / maxCost : 0, width, theme);
@@ -472,14 +500,14 @@ function renderMetricTable(
 	return out;
 }
 
-function renderModelTable(models: ModelMetric[], totalCost: number, innerW: number, theme: ThemeLike): string[] {
+function renderModelTable(models: ModelMetric[], knownCost: number, innerW: number, theme: ThemeLike): string[] {
 	const specs: ColSpec[] = [
 		{ id: 'model', header: '模型', w: 20, min: 14, align: 'left', flex: 3, priority: 0 },
 		{ id: 'req', header: '请求', w: 6, min: maxCellWidth(models.map((m) => String(m.totals.requests)), 2), align: 'right', flex: 1, priority: 5 },
 		{ id: 'in', header: '输入', w: 10, min: maxCellWidth(models.map((m) => fmtTokens(m.totals.input)), 4), align: 'right', flex: 1, priority: 2 },
 		{ id: 'out', header: '输出', w: 9, min: maxCellWidth(models.map((m) => fmtTokens(m.totals.output)), 4), align: 'right', flex: 1, priority: 4 },
 		{ id: 'cache', header: '缓存', w: 8, min: maxCellWidth(models.map((m) => hitRate(m.totals)), 4), align: 'right', flex: 1, priority: 3 },
-		{ id: 'cost', header: '费用', w: 10, min: maxCellWidth(models.map((m) => fmtCost(m.totals.cost)), 5), align: 'right', flex: 1, priority: 1 },
+		{ id: 'cost', header: '费用', w: 10, min: maxCellWidth(models.map((m) => totalCost(m.totals)), 5), align: 'right', flex: 1, priority: 1 },
 		{ id: 'share', header: '占比', w: 16, min: 14, align: 'left', flex: 0, priority: 6 },
 	];
 	const gapW = innerW >= 58 ? 2 : 1;
@@ -489,7 +517,7 @@ function renderModelTable(models: ModelMetric[], totalCost: number, innerW: numb
 	const out = [headerLine];
 
 	for (const m of models) {
-		const share = totalCost > 0 ? m.totals.cost / totalCost : 0;
+		const share = knownCost > 0 ? m.totals.cost / knownCost : 0;
 		const cells = cols.map(({ spec, width }) => {
 			switch (spec.id) {
 				case 'model': return fitPlain(m.model, width);
@@ -497,7 +525,7 @@ function renderModelTable(models: ModelMetric[], totalCost: number, innerW: numb
 				case 'in': return fitPlain(fmtTokens(m.totals.input), width, 'right');
 				case 'out': return fitPlain(fmtTokens(m.totals.output), width, 'right');
 				case 'cache': return padLeftAnsi(styleCache(theme, m.totals), width);
-				case 'cost': return theme.fg('warning', fitPlain(fmtCost(m.totals.cost), width, 'right'));
+				case 'cost': return theme.fg('warning', fitPlain(totalCost(m.totals), width, 'right'));
 				default: return shareCell(share, width, theme);
 			}
 		});
@@ -543,7 +571,7 @@ function renderUpstreamPairTable(pairs: UpstreamPair[], innerW: number, theme: T
 			if (spec.id === 'req') return fitPlain(p.requested ?? '未知', width);
 			if (spec.id === 'reported') return upstreamReportedCell(o, width, theme);
 			if (spec.id === 'count') return fitPlain(String(p.count), width, 'right');
-			if (spec.id === 'cost') return theme.fg('warning', fitPlain(fmtCost(p.cost), width, 'right'));
+			if (spec.id === 'cost') return theme.fg('warning', fitPlain(totalCost(p), width, 'right'));
 			return padAnsi(upstreamStatus(o, theme), width);
 		});
 		out.push({ text: cells.join(gap) });
@@ -667,10 +695,10 @@ function renderCard(model: ReportModel, width: number, theme: ThemeLike): string
 		pushTableSection(null, '', renderMetricTable(model.summary, innerW, '范围', null, theme));
 		if (model.days && model.days.length > 0) {
 			const peak = model.days.reduce((a, r) => (r.totals.cost > a.totals.cost ? r : a), model.days[0]);
-			pushTableSection('近 14 天趋势', `峰值 ${peak.label.slice(5)} · ${fmtCost(peak.totals.cost)}`, renderMetricTable(model.days, innerW, '日期', 'cost', theme));
+			pushTableSection('近 14 天趋势', `峰值 ${peak.label.slice(5)} · ${totalCost(peak.totals)}`, renderMetricTable(model.days, innerW, '日期', 'cost', theme));
 		}
 		const modelTitle = model.kind === 'model' ? '近 30 天模型' : '近 30 天 Top 模型';
-		pushTableSection(modelTitle, `${model.kind === 'model' ? `共 ${model.models.length} 个模型` : '按费用排序'} · 总费用 ${fmtCost(model.totalModelCost)}`, toLines(renderModelTable(model.models, model.totalModelCost, innerW, theme)));
+		pushTableSection(modelTitle, `${model.kind === 'model' ? `共 ${model.models.length} 个模型` : '按费用排序'} · 总费用 ${totalCost(model.summary[model.summary.length - 1].totals)}`, toLines(renderModelTable(model.models, model.totalModelCost, innerW, theme)));
 	} else if (model.kind === 'today') {
 		pushTableSection(null, '', renderMetricTable(model.summary, innerW, '范围', null, theme));
 		if (model.models.length > 0) {
@@ -682,7 +710,7 @@ function renderCard(model: ReportModel, width: number, theme: ThemeLike): string
 	} else if (model.kind === 'daily') {
 		pushTableSection(null, '', renderMetricTable(model.summary, innerW, '范围', null, theme));
 		const peak = model.days.length > 0 ? model.days.reduce((a, r) => (r.totals.cost > a.totals.cost ? r : a), model.days[0]) : undefined;
-		pushTableSection('每日明细', peak ? `峰值 ${peak.label} · ${fmtCost(peak.totals.cost)}` : '', renderMetricTable(model.days, innerW, '日期', 'cost', theme));
+		pushTableSection('每日明细', peak ? `峰值 ${peak.label} · ${totalCost(peak.totals)}` : '', renderMetricTable(model.days, innerW, '日期', 'cost', theme));
 	} else if (model.kind === 'upstream') {
 		const s = model.upSummary;
 		const rateCell = s.count > 0 ? theme.fg(s.mismatch > 0 ? 'warning' : 'success', s.rate) : theme.fg('dim', s.rate);
@@ -721,12 +749,12 @@ function renderPlainFallback(model: ReportModel): string {
 	const lines: string[] = [];
 	if (model.kind === 'upstream') {
 		lines.push(`上游捕获 ${model.upSummary.count} 次，一致率 ${model.upSummary.rate}，不一致 ${model.upSummary.mismatch}，未返回 ${model.upSummary.missing}`);
-		for (const p of model.upSummary.pairs) lines.push(`${p.requested ?? '未知'} -> ${p.reported ?? '未返回'}  次数 ${p.count}  ${fmtCost(p.cost)}`);
+		for (const p of model.upSummary.pairs) lines.push(`${p.requested ?? '未知'} -> ${p.reported ?? '未返回'}  次数 ${p.count}  ${totalCost(p)}`);
 		lines.push('');
 		for (const r of model.recent) lines.push(`${localDayKey(r.ts)}  ${r.requested ?? '未知'} -> ${r.reported ?? '未返回'}  ${r.cost !== undefined ? fmtCost(r.cost) : '—'}`);
 		return lines.join('\n');
 	}
-	const row = (r: MetricRow) => `${r.label}  请求 ${r.totals.requests}  输入 ${fmtTokens(r.totals.input)}  输出 ${fmtTokens(r.totals.output)}  缓存 ${hitRate(r.totals)}  ${fmtCost(r.totals.cost)}`;
+	const row = (r: MetricRow) => `${r.label}  请求 ${r.totals.requests}  输入 ${fmtTokens(r.totals.input)}  输出 ${fmtTokens(r.totals.output)}  缓存 ${hitRate(r.totals)}  ${totalCost(r.totals)}`;
 	for (const r of model.summary) lines.push(row(r));
 	if (model.kind === 'overview' || model.kind === 'model' || model.kind === 'daily') {
 		if (model.days) {
@@ -735,31 +763,21 @@ function renderPlainFallback(model: ReportModel): string {
 		}
 		if ('models' in model && model.models) {
 			lines.push('');
-			for (const m of model.models) lines.push(`${m.model}  请求 ${m.totals.requests}  输入 ${fmtTokens(m.totals.input)}  输出 ${fmtTokens(m.totals.output)}  缓存 ${hitRate(m.totals)}  ${fmtCost(m.totals.cost)}`);
+			for (const m of model.models) lines.push(`${m.model}  请求 ${m.totals.requests}  输入 ${fmtTokens(m.totals.input)}  输出 ${fmtTokens(m.totals.output)}  缓存 ${hitRate(m.totals)}  ${totalCost(m.totals)}`);
 		}
 	} else if (model.kind === 'today') {
-		for (const m of model.models) lines.push(`${m.model}  请求 ${m.totals.requests}  ${fmtCost(m.totals.cost)}`);
+		for (const m of model.models) lines.push(`${m.model}  请求 ${m.totals.requests}  ${totalCost(m.totals)}`);
 		for (const r of model.buckets) lines.push(row(r));
 	}
 	return lines.join('\n');
 }
 
-function sessionRows(ctx: ExtensionContext): UsageRow[] {
-	const out: UsageRow[] = [];
-	for (const entry of ctx.sessionManager.getBranch()) {
-		if (entry.type !== 'message') continue;
-		const msg = entry.message;
-		if (msg.role !== 'assistant' || !msg.usage) continue;
-		const ts = typeof msg.timestamp === 'number' ? msg.timestamp : Date.parse(entry.timestamp);
-		out.push(toUsageRow(ts, msg.model, {
-			input: msg.usage.input,
-			output: msg.usage.output,
-			cacheRead: msg.usage.cacheRead,
-			cacheWrite: msg.usage.cacheWrite,
-			cost: msg.usage.cost,
-		}));
-	}
-	return out;
+function branchData(ctx: ExtensionContext): SessionData {
+	const file = ctx.sessionManager.getSessionFile();
+	const source = file ? path.resolve(file) : '';
+	const data: SessionData = { rows: [], obs: [] };
+	for (const entry of ctx.sessionManager.getBranch()) collectEntry(data, entry, source);
+	return mergeData(data, { rows: [], obs: [] }, 0);
 }
 
 function isReportModel(v: unknown): v is ReportModel {
@@ -778,13 +796,12 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 	const cache = new Map<string, { mtimeMs: number; size: number; rows: UsageRow[]; obs: ObsRow[] }>();
 	let placement: Placement = 'aboveEditor';
 	let lastTodayScan = 0;
-	let cachedToday: UsageRow[] = [];
-	let cachedTodayObs: ObsRow[] = [];
+	let cachedToday: SessionData = { rows: [], obs: [] };
 
 	function sessionsRoot(ctx: ExtensionContext): string {
 		const f = ctx.sessionManager.getSessionFile();
-		if (f) return path.dirname(path.dirname(f));
-		return path.join(os.homedir(), '.omp', 'agent', 'sessions');
+		if (f) return path.dirname(path.dirname(path.resolve(f)));
+		return path.join(process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.omp', 'agent'), 'sessions');
 	}
 
 	function readData(ctx: ExtensionContext, minTimeMs: number): { rows: UsageRow[]; obs: ObsRow[] } {
@@ -819,11 +836,8 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				const rows: UsageRow[] = [];
 				const obs: ObsRow[] = [];
 				try {
-					for (const line of fs.readFileSync(fp, 'utf8').split('\n')) {
-						const parsed = parseSessionLine(line);
-						if (parsed.row) rows.push(parsed.row);
-						if (parsed.obs) obs.push(parsed.obs);
-					}
+					const data = { rows, obs };
+					for (const line of fs.readFileSync(fp, 'utf8').split('\n')) parseSessionLine(data, line, fp);
 				} catch { continue; }
 				cache.set(fp, { mtimeMs: st.mtimeMs, size: st.size, rows, obs });
 				for (const r of rows) if (r.ts >= minTimeMs) all.push(r);
@@ -833,34 +847,14 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		return { rows: all, obs: allObs };
 	}
 
-	function readRows(ctx: ExtensionContext, minTimeMs: number): UsageRow[] {
-		return readData(ctx, minTimeMs).rows;
-	}
-
-	function collectUpstream(ctx: ExtensionContext, minTimeMs: number): { obs: ObsRow[]; rows: UsageRow[] } {
-		const { rows, obs } = readData(ctx, minTimeMs);
-		// Merge in-memory branch entries in case the session file write has not landed yet.
-		const byResp = new Map<string, ObsRow>();
-		for (const o of obs) byResp.set(o.responseId, o);
-		for (const entry of ctx.sessionManager.getBranch()) {
-			if (entry.type !== 'custom' || entry.customType !== 'upstream-model') continue;
-			const ts = Date.parse(entry.timestamp);
-			const o = toObsRow(Number.isFinite(ts) ? ts : Date.now(), entry.data);
-			if (o) byResp.set(o.responseId, o);
-		}
-		return { obs: [...byResp.values()].filter((o) => o.ts >= minTimeMs).sort((a, b) => a.ts - b.ts), rows };
-	}
-
-	function todayRows(ctx: ExtensionContext, force = false): UsageRow[] {
+	function todayRows(ctx: ExtensionContext, branch: SessionData, force = false): UsageRow[] {
 		const now = Date.now();
 		const midnight = startOfLocalDay(new Date(now));
 		if (force || now - lastTodayScan >= 15_000) {
-			const data = readData(ctx, midnight);
-			cachedToday = data.rows;
-			cachedTodayObs = data.obs;
+			cachedToday = readData(ctx, midnight);
 			lastTodayScan = now;
 		}
-		return cachedToday.filter((r) => r.ts >= midnight);
+		return mergeData(branch, cachedToday, midnight).rows;
 	}
 
 	function latestUpstream(ctx: ExtensionContext): { requested?: string; reported?: string } | undefined {
@@ -876,7 +870,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			};
 		}
 		let best: ObsRow | undefined;
-		for (const o of cachedTodayObs) if (!best || o.ts > best.ts) best = o;
+		for (const o of cachedToday.obs) if (!best || o.ts > best.ts) best = o;
 		return best;
 	}
 
@@ -927,7 +921,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				fitPlain(`↑ ${fmtTokens(v.input)}`, 12, 'right'),
 				fitPlain(`↓ ${fmtTokens(v.output)}`, 12, 'right'),
 				fitPlain(`缓存 ${hitRate(v)}`, 12, 'right'),
-				fitPlain(fmtCost(v.cost), 10, 'right'),
+				fitPlain(totalCost(v), 10, 'right'),
 			];
 			const gap = '  ';
 			if (innerW >= plainWidth(cols.join(gap))) {
@@ -940,7 +934,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				].map((c, i) => padAnsi(c, plainWidth(cols[i]))).join(gap);
 			}
 			// Narrow terminal: compact two-segment layout.
-			const compact = `${label} ↑${fmtTokens(v.input)} ↓${fmtTokens(v.output)} 缓存${hitRate(v)} ${fmtCost(v.cost)}`;
+			const compact = `${label} ↑${fmtTokens(v.input)} ↓${fmtTokens(v.output)} 缓存${hitRate(v)} ${totalCost(v)}`;
 			return theme.style('accent strong', fitPlain(label, 4)) + ' ' + fitPlain(compact.slice(compact.indexOf(' ') + 1), innerW - 5);
 		};
 
@@ -956,8 +950,9 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 
 	function renderWidget(ctx: ExtensionContext, force = false): void {
 		if (!ctx.hasUI || placement === 'off') return;
-		const s = sumRows(sessionRows(ctx));
-		const t = sumRows(todayRows(ctx, force));
+		const branch = branchData(ctx);
+		const s = sumRows(branch.rows);
+		const t = sumRows(todayRows(ctx, branch, force));
 		const up = latestUpstream(ctx);
 		const snap = { s, t, ...(up ? { up } : {}) };
 		const factory = (_ui: unknown, theme: unknown) => ({
@@ -969,6 +964,8 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 	function buildReport(ctx: ExtensionContext, mode: string, daysArg?: number): ReportModel {
 		const now = new Date();
 		const todayStart = startOfLocalDay(now);
+		const branch = branchData(ctx);
+		const collect = (since: number) => mergeData(branch, readData(ctx, since), since);
 		const groupBy = (rows: UsageRow[], keyFn: (r: UsageRow) => string) => {
 			const map = new Map<string, UsageRow[]>();
 			for (const r of rows) {
@@ -985,7 +982,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				.sort((a, b) => b.totals.cost - a.totals.cost);
 
 		if (mode === 'today') {
-			const rows = todayRows(ctx, true);
+			const { rows } = collect(todayStart);
 			const models = sortModels(rows);
 			const buckets = groupBy(rows, (r) => {
 				const d = new Date(r.ts);
@@ -1012,11 +1009,12 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		if (mode === 'upstream') {
 			const limit = daysArg && daysArg > 0 ? Math.min(Math.floor(daysArg), 200) : 15;
 			const windowStart = todayStart - 29 * 86_400_000;
-			const { obs, rows } = collectUpstream(ctx, windowStart);
+			const { obs, rows } = collect(windowStart);
+			obs.sort((a, b) => b.ts - a.ts);
 			const upSummary = buildUpstreamSummary(obs, rows);
 			const costByResp = new Map<string, number>();
-			for (const r of rows) if (r.responseId) costByResp.set(r.responseId, r.usage.cost);
-			const recent: UpstreamRecent[] = [...obs].reverse().slice(0, limit).map((o) => {
+			for (const r of rows) if (r.responseId && r.usage.cost !== undefined) costByResp.set(r.responseId, r.usage.cost);
+			const recent: UpstreamRecent[] = obs.slice(0, limit).map((o) => {
 				const cost = costByResp.get(o.responseId);
 				return {
 					ts: o.ts,
@@ -1031,7 +1029,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 
 		if (mode === 'daily') {
 			const days = daysArg && daysArg > 0 ? Math.min(Math.floor(daysArg), 365) : 30;
-			const rows = readRows(ctx, todayStart - (days - 1) * 86_400_000);
+			const { rows } = collect(todayStart - (days - 1) * 86_400_000);
 			const dayRows: MetricRow[] = [...groupBy(rows, (r) => localDayKey(r.ts)).entries()]
 				.sort((a, b) => b[0].localeCompare(a[0]))
 				.map(([k, rs]) => ({ label: k, totals: sumRows(rs) }));
@@ -1044,7 +1042,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		}
 
 		const windowStart = todayStart - 29 * 86_400_000;
-		const { rows, obs } = readData(ctx, windowStart);
+		const { rows, obs } = collect(windowStart);
 		const summary: MetricRow[] = [
 			{ label: '今日', totals: sumRows(rows.filter((r) => r.ts >= todayStart)), highlight: true, today: true },
 			{ label: '昨日', totals: sumRows(rows.filter((r) => r.ts >= todayStart - 86_400_000 && r.ts < todayStart)) },
@@ -1113,7 +1111,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		try { renderWidget(ctx, force); } catch { /* widget must never break a session event */ }
 	};
 	pi.on('session_start', (_e, ctx) => {
-		cachedToday = [];
+		cachedToday = { rows: [], obs: [] };
 		lastTodayScan = 0;
 		refresh(ctx, true);
 	});

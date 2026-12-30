@@ -97,7 +97,8 @@ omp plugin link <本地仓库路径>
 - **输入**：非缓存输入 tokens（`usage.input`）。
 - **缓存命中率**：`cacheRead / (input + cacheRead + cacheWrite)`。命中率 `>= 90%` 显示绿色，`< 70%` 显示黄色提示。
 - **费用**：API 等效费用（读取会话中记录的 `usage.cost`），非订阅账单实扣金额。
-- **数据来源**：扫描会话目录（默认 `~/.omp/agent/sessions/<项目>/*.jsonl`）中的 assistant 消息 `usage` 字段；会话内数据同时合并当前分支内存条目。
+- **数据来源**：会话行只统计当前分支；今日及历史报表合并所有项目的会话日志（默认 `~/.omp/agent/sessions/<项目>/*.jsonl`）与当前分支尚未写入的记录。按 `responseId` 或同一会话文件内的条目 ID 去重，不按时间或 Token 数推测重复。
+- **缺少费用**：仍计入请求和 Token。费用全部未知时显示 `—`，部分未知时以 `≥` 标注已知小计。费用排序、占比和峰值仅按已知金额计算。
 
 ## 上游模型（upstream）联动说明
 
