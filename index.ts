@@ -22,7 +22,7 @@ const commands = [
 	['widget', '设置常驻卡片位置和显示模式'],
 	['refresh', '丢弃用量缓存并重新统计'],
 	['help', '查看使用帮助'],
-];
+] as const;
 const dayCommands = new Set(['daily', 'project', 'sessions', 'provider', 'cache']);
 const selectors = new Map<string, string[][]>([
 	['project', [['current', '当前项目近 30 天']]],
@@ -251,18 +251,28 @@ function projectLabel(key: string): string {
 	return (path.win32.basename(key) || key).replace(/[\x00-\x1f\x7f]/g, '');
 }
 
-function ranked(rows: UsageRow[], key: (row: UsageRow) => string): MetricRow[] {
-	const groups = new Map<string, MetricRow>();
+function groupTotals<K>(rows: UsageRow[], key: (row: UsageRow) => K): Map<K, Totals> {
+	const groups = new Map<K, Totals>();
 	for (const row of rows) {
-		const label = key(row);
-		let group = groups.get(label);
-		if (!group) {
-			group = { label, totals: sumRows([]) };
-			groups.set(label, group);
+		const k = key(row);
+		let totals = groups.get(k);
+		if (!totals) {
+			totals = emptyTotals();
+			groups.set(k, totals);
 		}
-		addUsage(group.totals, row);
+		addUsage(totals, row);
 	}
-	return [...groups.values()].sort((a, b) => b.totals.cost - a.totals.cost || b.totals.requests - a.totals.requests || a.label.localeCompare(b.label));
+	return groups;
+}
+
+function ranked(rows: UsageRow[], key: (row: UsageRow) => string): MetricRow[] {
+	return Array.from(groupTotals(rows, key), ([label, totals]) => ({ label, totals }))
+		.sort((a, b) => b.totals.cost - a.totals.cost || b.totals.requests - a.totals.requests || a.label.localeCompare(b.label));
+}
+
+function modelTotals(rows: UsageRow[]): ModelMetric[] {
+	return Array.from(groupTotals(rows, r => r.model), ([model, totals]) => ({ model, totals }))
+		.sort((a, b) => b.totals.cost - a.totals.cost);
 }
 
 function startsTurn(entry: ReturnType<ExtensionContext['sessionManager']['getBranch']>[number]): boolean {
@@ -489,8 +499,12 @@ function addUsage(t: Totals, row: UsageRow): void {
 	else t.cost += u.cost;
 }
 
+function emptyTotals(): Totals {
+	return { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+}
+
 function sumRows(rows: UsageRow[]): Totals {
-	const t: Totals = { requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
+	const t = emptyTotals();
 	for (const r of rows) addUsage(t, r);
 	return t;
 }
@@ -577,7 +591,7 @@ function dailyTotals(rows: UsageRow[], now: Date, days: number): MetricRow[] {
 	const result: MetricRow[] = [];
 	for (let i = 0; i < days; i++) {
 		const label = localDayKey(startOfLocalDay(now, -i));
-		const day = sumRows([]);
+		const day = emptyTotals();
 		totals.set(label, day);
 		result.push({ label, totals: day, today: i === 0 });
 	}
@@ -1232,40 +1246,75 @@ function isReportModel(v: unknown): v is ReportModel {
 	return 'models' in v && Array.isArray(v.models) && 'totalModelCost' in v && typeof v.totalModelCost === 'number';
 }
 
-export default function ccusageMeter(pi: ExtensionAPI) {
-	let logs = new LogCache();
-	const profile = process.env.OMP_PROFILE;
-	const agentDir = profile && path.basename(profile) === profile && profile !== '..' && profile !== '.'
-		? path.join(os.homedir(), '.omp', 'profiles', profile, 'agent')
-		: process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.omp', 'agent');
-	const preferences = path.join(agentDir, 'ccusage.json');
-	let placement: Placement = 'aboveEditor';
-	let widgetMode: WidgetMode = 'standard';
-	let preferenceWarning = false;
-	try {
-		const saved: unknown = JSON.parse(fs.readFileSync(preferences, 'utf8'));
-		if (saved && typeof saved === 'object' && 'placement' in saved &&
-			(saved.placement === 'aboveEditor' || saved.placement === 'belowEditor' || saved.placement === 'off')) {
-			placement = saved.placement;
-			if ('mode' in saved && (saved.mode === 'compact' || saved.mode === 'standard' || saved.mode === 'detailed')) widgetMode = saved.mode;
-		} else preferenceWarning = true;
-	} catch (error) {
-		preferenceWarning = (error as NodeJS.ErrnoException).code !== 'ENOENT';
+type SessionContext = Pick<ExtensionContext, 'sessionManager' | 'cwd'>;
+interface BranchSnapshot extends SessionData {
+	turn: Totals;
+	turns: number;
+	latest?: ObsRow;
+}
+
+interface WidgetSnapshot {
+	turn: Totals;
+	session: Totals;
+	today: Totals;
+	up?: ObsRow;
+}
+
+type CalendarQuery =
+	| { mode: 'today' | 'week' }
+	| { mode: 'month'; month?: string }
+	| { mode: 'monthly'; months: number };
+
+type RollingQuery =
+	| { mode: 'project'; days: number; current: boolean }
+	| { mode: 'daily' | 'cache' | 'sessions' | 'provider'; days: number };
+
+type HistoryQuery = CalendarQuery | RollingQuery | { mode: 'overview' | 'model' };
+
+type ReportQuery = HistoryQuery
+	| { mode: 'turn' }
+	| { mode: 'session' }
+	| { mode: 'upstream'; scope: 'session' | 'today' | 'history'; filter?: 'mismatch' | 'missing'; limit: number };
+
+// Convert validated command arguments once; queries never interpret command strings.
+function reportQuery(mode: ReportQuery['mode'], arg: string | undefined, options: string[]): ReportQuery {
+	switch (mode) {
+		case 'upstream':
+			return {
+				mode,
+				scope: options.includes('session') ? 'session' : options.includes('today') ? 'today' : 'history',
+				filter: options.find(s => s === 'mismatch' || s === 'missing'),
+				limit: Math.min(Number(options.find(s => /^\d+$/.test(s)) ?? 15), 200),
+			};
+		case 'month': return { mode, month: arg };
+		case 'monthly': return { mode, months: Math.min(Number(arg ?? 6), 36) };
+		case 'project': return { mode, current: arg === 'current', days: Math.min(Number(arg) || 30, 365) };
+		case 'daily': case 'cache': case 'sessions': case 'provider':
+			return { mode, days: Math.min(Number(arg ?? 30), 365) };
+		case 'session': return { mode };
+		case 'turn': return { mode };
+		default: return { mode };
 	}
-	let generation = 0;
+}
+
+// Collection owns file caches, in-flight reads and the incremental branch cursor.
+function createUsageStore(agentDir: string) {
+	let logs = new LogCache();
 	let todayCache: { root: string; midnight: number; scanned: number; data: SessionData } | undefined;
 	let pending: { root: string; since: number; promise: Promise<SessionData> } | undefined;
 	let cursor: { file: string; index: number; id: string; data: SessionData; turn?: number; priorChildren?: Set<string>; turns: number; childTurns: Map<string, number> } | undefined;
 
 	function invalidateLogs() {
-		generation++;
 		logs = new LogCache();
 		pending = undefined;
 		todayCache = undefined;
 		cursor = undefined;
 	}
 
-	async function includeChildren(cache: LogCache, data: SessionData, files: Set<string>, seen?: Set<string>, roots?: Map<string, Origin>, childTurns?: Map<string, number>, since = 0): Promise<void> {
+	async function includeChildren(cache: LogCache, data: SessionData, files: Set<string>, options: {
+		seen?: Set<string>; roots?: Map<string, Origin>; childTurns?: Map<string, number>; since?: number;
+	}): Promise<void> {
+		const { seen, roots, childTurns, since = 0 } = options;
 		const { childReads } = cache;
 		for (const file of files) {
 			seen?.add(file);
@@ -1300,7 +1349,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		}
 	}
 
-	async function branchData(ctx: ExtensionContext, analyzeTurns = false): Promise<SessionData & { turn: Totals; turns: number; latest?: ObsRow }> {
+	async function branchData(ctx: SessionContext, analyzeTurns = false): Promise<BranchSnapshot> {
 		const file = ctx.sessionManager.getSessionFile();
 		const source = file ? path.resolve(file) : '';
 		const entries = ctx.sessionManager.getBranch();
@@ -1336,13 +1385,13 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		const extra: SessionData = { rows: [], obs: [], origin: data.origin };
 		const active = turn === undefined ? [] : data.rows.slice(turn);
 		const branch = mergeData(data, extra, 0);
-		if (current.size) await includeChildren(cache, extra, current, undefined, undefined, childTurns);
-		const totals = turn === undefined ? sumRows([]) : sumRows(mergeData({ rows: active, obs: [] }, extra, 0).rows);
-		if (priorChildren) await includeChildren(cache, extra, new Set(priorChildren), undefined, undefined, childTurns);
+		if (current.size) await includeChildren(cache, extra, current, { childTurns });
+		const totals = turn === undefined ? emptyTotals() : sumRows(mergeData({ rows: active, obs: [] }, extra, 0).rows);
+		if (priorChildren) await includeChildren(cache, extra, new Set(priorChildren), { childTurns });
 		return { ...(extra.rows.length || extra.obs.length ? mergeData(branch, extra, 0) : branch), turn: totals, turns, latest, origin: data.origin };
 	}
 
-	function sessionsRoot(ctx: ExtensionContext): string {
+	function sessionsRoot(ctx: SessionContext): string {
 		const f = ctx.sessionManager.getSessionFile();
 		if (f) return path.dirname(path.dirname(path.resolve(f)));
 		return path.join(agentDir, 'sessions');
@@ -1396,13 +1445,13 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				}
 			}
 		}
-		if (roots.size) await includeChildren(cache, data, new Set(roots.keys()), seen, roots, undefined, since);
+		if (roots.size) await includeChildren(cache, data, new Set(roots.keys()), { seen, roots, since });
 		data.lineage = { sessions };
 		for (const file of cache.keys()) if (!seen.has(file)) cache.delete(file);
 		return data;
 	}
 
-	function readData(root: string, since: number): Promise<SessionData> {
+	function readData(ctx: SessionContext, since: number, root = sessionsRoot(ctx)): Promise<SessionData> {
 		if (pending?.root === root && pending.since <= since) return pending.promise;
 		// Serialize different windows so only one scan mutates file offsets at a time.
 		const cache = logs;
@@ -1413,325 +1462,406 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		return promise;
 	}
 
-	function buildWidgetCard(snap: { turn: Totals; s: Totals; t: Totals; up?: ObsRow }, width: number, theme: ThemeLike): string[] {
-		if (width <= 0) return [];
-		const outerW = width - 1;
-		const innerW = outerW - 6;
-		const b = theme.symbols.box;
-		const railFg = (s: string) => theme.fg('borderMuted', s);
-		const frameFg = (s: string) => theme.fg('border', s);
+	async function readToday(ctx: SessionContext, now: Date, force: boolean): Promise<SessionData> {
+		const root = sessionsRoot(ctx);
+		const midnight = startOfLocalDay(now);
+		if (!force && todayCache?.root === root && todayCache.midnight === midnight && now.getTime() - todayCache.scanned < 15_000) {
+			return todayCache.data;
+		}
+		const cache = logs;
+		const data = await readData(ctx, midnight, root);
+		if (cache === logs) todayCache = { root, midnight, scanned: now.getTime(), data };
+		return data;
+	}
 
-		let badgePlain = '';
-		let badgeStyled = '';
-		if (snap.up) {
-			if (snap.up.reported && snap.up.requested && snap.up.reported !== snap.up.requested) {
-				badgePlain = `上游 ${snap.up.requested}→${snap.up.reported}`;
-				badgeStyled = theme.fg('warning', badgePlain);
-			} else if (snap.up.reported) {
-				badgePlain = `上游 ${snap.up.reported}`;
-				badgeStyled = theme.fg(snap.up.requested ? 'success' : 'dim', badgePlain);
-			} else {
-				badgePlain = '上游 未返回';
-				badgeStyled = theme.fg('dim', badgePlain);
-			}
-		}
+	return { branchData, readData, readToday, invalidateLogs, resetBranch() { cursor = undefined; } };
+}
 
-		const detailed = widgetMode === 'detailed';
-		const metrics: [string, Totals][] = [['会话', snap.s], ['今日', snap.t]];
-		if (detailed || widgetMode === 'compact') metrics.unshift(['本轮', snap.turn]);
-		if (widgetMode === 'compact') {
-			const parts = metrics.map(([label, v]) => label + ' ' + styleCost(theme, totalCost(v)));
-			const gap = theme.fg('dim', ' │ ');
-			const join = plainWidth(parts.join(gap)) <= width ? gap : ' ';
-			let line = '';
-			for (const part of [...parts, '缓存 ' + styleCache(theme, snap.s), badgeStyled]) {
-				if (!part) continue;
-				const next = line ? line + join + part : part;
-				if (plainWidth(next) <= width) line = next;
-			}
-			return [line || truncatePlain('本轮 ' + totalCost(snap.turn), width)];
-		}
+// All ranges are local-time, half-open. The comparison may require a wider
+// disk scan, but never widens the rows presented as the current period.
+interface TimeRange { since: number; until: number }
+interface ReportPeriod extends TimeRange {
+	previous?: TimeRange;
+	commonDays?: number;
+}
 
-		const costs = metrics.map(([, v]) => totalCost(v));
-		const costWidth = maxCellWidth(costs, 1);
-		if (innerW < 5 + costWidth) {
-			return metrics.map(([label], i) => {
-				const cost = costs[i];
-				if (plainWidth(cost) > width) return truncatePlain(label, width);
-				return fitPlain(label, width - plainWidth(cost)) + styleCost(theme, cost);
-			});
+function historyPeriod(query: HistoryQuery, now: Date): ReportPeriod {
+	const tomorrow = startOfLocalDay(now, 1);
+	const throughNow = now.getTime() + 1;
+	switch (query.mode) {
+		case 'today': case 'week': {
+			const week = query.mode === 'week';
+			const offset = week ? -((now.getDay() + 6) % 7) : 0;
+			const days = week ? 7 : 1;
+			const cutoff = new Date(now);
+			cutoff.setDate(now.getDate() - days);
+			return {
+				since: startOfLocalDay(now, offset), until: throughNow,
+				previous: { since: startOfLocalDay(now, offset - days), until: cutoff.getTime() + 1 },
+			};
 		}
-		const title = 'Token 用量';
-		const available = outerW - plainWidth(title) - 10;
-		if (plainWidth(badgePlain) > available) {
-			const mismatch = snap.up?.requested && snap.up.reported && snap.up.requested !== snap.up.reported;
-			badgePlain = mismatch ? '上游不一致' : '';
-			badgeStyled = theme.fg('warning', badgePlain);
+		case 'month': {
+			const month = query.month ? new Date(query.month + '-01T00:00:00') : monthStart(now);
+			const since = month.getTime();
+			const next = monthStart(month, 1).getTime();
+			if (next < tomorrow) return { since, until: next };
+			const cutoff = new Date(now);
+			cutoff.setMonth(now.getMonth() - 1);
+			// March 31 has no counterpart in February. Compare complete shared days only.
+			const shorter = cutoff.getTime() >= since;
+			return {
+				since, until: throughNow,
+				previous: { since: monthStart(month, -1).getTime(), until: shorter ? since : cutoff.getTime() + 1 },
+				commonDays: shorter ? new Date(since - 1).getDate() : undefined,
+			};
 		}
-		const showBadge = badgePlain && plainWidth(badgePlain) <= available;
-		const fill = outerW - plainWidth(title) - (showBadge ? plainWidth(badgePlain) + 8 : 5);
-		const topLine = fill >= 1 ? frameFg(b.topLeft + b.horizontal + ' ') + theme.style('accent strong', title)
-			+ frameFg(' ' + b.horizontal.repeat(fill)) + (showBadge ? ' ' + badgeStyled + frameFg(' ' + b.horizontal) : '') + frameFg(b.topRight)
-			: topFrameBorder(title, '', outerW, theme);
+		case 'monthly': return { since: monthStart(now, 1 - query.months).getTime(), until: tomorrow };
+		default: return { since: startOfLocalDay(now, 1 - ('days' in query ? query.days : 30)), until: tomorrow };
+	}
+}
 
-		// Select whole columns for all rows together. Never clip a currency value to fit a token column.
-		const columns = [
-			...(detailed ? [{ rank: 1, values: metrics.map(([, v]) => v.requests + ' 请求') }] : []),
-			{ rank: 3, values: metrics.map(([, v]) => '↑ ' + fmtTokens(v.input)) },
-			{ rank: 4, values: metrics.map(([, v]) => '↓ ' + fmtTokens(v.output)) },
-			{ rank: 2, values: metrics.map(([, v]) => theme.fg('muted', '缓存 ') + styleCache(theme, v)) },
-			{ rank: 0, values: costs.map(cost => styleCost(theme, cost)) },
-		].map(col => ({ ...col, width: maxCellWidth(col.values, 1) }));
-		let remaining = innerW - 4;
-		for (const col of [...columns].sort((a, b) => a.rank - b.rank)) {
-			if (remaining > col.width) remaining -= col.width + 1;
-			else col.width = 0;
+function comparePeriod(period: ReportPeriod, now: Date, mode: HistoryQuery['mode'], rows: UsageRow[], totals: Totals, previous?: Totals) {
+	const summary: MetricRow[] = [];
+	const notes: string[] = [];
+	if (previous) {
+		let current = totals;
+		if (period.commonDays) {
+			const commonEnd = startOfLocalDay(new Date(period.since), period.commonDays);
+			current = emptyTotals();
+			for (const row of rows) if (row.ts < commonEnd) addUsage(current, row);
+			summary.push({ label: '本月同期', totals: current });
+			notes.push('同期只比较前 ' + period.commonDays + ' 个完整自然日');
+		} else notes.push('同期截止 ' + String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0'));
+		summary.push({ label: mode === 'today' ? '昨日同期' : mode === 'week' ? '上周同期' : '上月同期', totals: previous });
+		notes.push(comparison(current, previous));
+	}
+	return { summary, notes };
+}
+
+function sessionReport(branch: BranchSnapshot): Analysis {
+	const totals = sumRows(branch.rows);
+	const n = branch.turns;
+	const perTurn = Array.from({ length: n }, (_, i) => ({ label: '第 ' + (i + 1) + ' 轮', totals: emptyTotals() }));
+	const attributed = emptyTotals();
+	for (const r of branch.rows) if (r.turn && r.turn <= n) {
+		addUsage(perTurn[r.turn - 1].totals, r);
+		addUsage(attributed, r);
+	}
+	perTurn.sort((a, b) => b.totals.cost - a.totals.cost);
+	const avg = n ? totalCost({ ...attributed, cost: attributed.cost / n }) : '—';
+	const peak = perTurn[0];
+	const notes = [
+		`用户轮次 ${n} · 每轮请求 ${n ? (attributed.requests / n).toFixed(1) : '—'} · 每轮费用 ${avg}`,
+		`缓存读取 ${fmtTokens(totals.cacheRead)} · 写入 ${fmtTokens(totals.cacheWrite)}`,
+		'单轮峰值 ' + (peak && !attributed.unknownCosts ? peak.label + ' · ' + totalCost(peak.totals) : '—'),
+	];
+	if (totals.requests !== attributed.requests) notes.push('未归入轮次的请求 ' + (totals.requests - attributed.requests));
+	return { kind: 'analysis', subtitle: '当前会话 · 当前分支', summary: [{ label: '会话', totals }, { label: '本轮', totals: branch.turn }], notes,
+		sections: [{ title: '高消耗轮次 · 前 10', header: '轮次', rows: perTurn.slice(0, 10) }] };
+}
+
+function calendarReport(
+	query: CalendarQuery,
+	now: Date, period: ReportPeriod, rows: UsageRow[], incomplete: boolean, previous?: Totals,
+): ReportModel {
+	const { since, until } = period;
+	const totals = sumRows(rows);
+	const { summary, notes } = comparePeriod(period, now, query.mode, rows, totals, previous);
+	if (query.mode === 'today') {
+		const slots = groupTotals(rows, r => Math.floor(new Date(r.ts).getHours() / 5) * 5);
+		const buckets = Array.from(slots, ([hour, totals]) => {
+			const end = Math.min(hour + 5, 24);
+			const label = String(hour).padStart(2, '0') + ':00-' + String(end).padStart(2, '0') + ':00';
+			return { label, totals };
+		}).sort((a, b) => a.label.localeCompare(b.label));
+		return {
+			kind: 'today', subtitle: localDayKey(since),
+			summary: [{ label: '今日合计', totals, highlight: true }, ...summary], notes,
+			models: modelTotals(rows), buckets, totalModelCost: totals.cost,
+		};
+	}
+	const month = new Date(since);
+	const end = new Date(until - 1);
+	const monthly = query.mode === 'monthly';
+	const label = monthly ? '近 ' + query.months + ' 个月' : query.mode === 'week' ? '本周' : monthKey(month);
+	let periods: MetricRow[];
+	if (monthly) {
+		periods = Array.from({ length: query.months }, (_, i) => ({ label: monthKey(monthStart(now, -i)), totals: emptyTotals() }));
+		for (const row of rows) {
+			const d = new Date(row.ts);
+			const i = 12 * (now.getFullYear() - d.getFullYear()) + now.getMonth() - d.getMonth();
+			addUsage(periods[i].totals, row);
 		}
-		const visible = columns.filter(col => col.width);
-		const gap = ' '.repeat(1 + Math.floor(remaining / visible.length));
-		const rows = metrics.map(([label], i) => {
-			const cells = visible.map(col => padLeftAnsi(col.values[i], col.width));
-			const text = theme.style('accent strong', label) + gap + cells.join(gap);
-			return railFg(b.vertical) + '  ' + padAnsi(text, innerW) + '  ' + railFg(b.vertical);
+	} else {
+		periods = dailyTotals(rows, end, query.mode === 'week' ? (now.getDay() + 6) % 7 + 1 : end.getDate());
+		periods[0].today = !!period.previous;
+	}
+	if (query.mode === 'month') {
+		const historical = !period.previous;
+		const todayStart = startOfLocalDay(now);
+		const length = new Date(monthStart(month, 1).getTime() - 1).getDate();
+		const elapsed = historical ? length : now.getDate() - 1 + (now.getTime() - todayStart) / (startOfLocalDay(now, 1) - todayStart);
+		const reliable = elapsed > 0 && !totals.unknownCosts && !incomplete;
+		const daily = reliable ? totals.cost / elapsed : undefined;
+		notes.push('日均费用 ' + (daily === undefined ? '—' : fmtCost(daily)) + (historical ? '' : ' · 预计全月 ' + (daily === undefined ? '—' : fmtCost(daily * length))));
+	}
+	return { kind: 'analysis', subtitle: label + ' · 自然周期', summary: [{ label, totals }, ...summary],
+		notes: [localDayKey(since) + ' 至 ' + localDayKey(until - 1), ...notes],
+		sections: [{ title: monthly ? '每月明细' : '每日明细', header: monthly ? '月份' : '日期', rows: periods }] };
+}
+
+function rollingReport(query: RollingQuery, now: Date, rows: UsageRow[], origin?: Origin): ReportModel {
+	const { mode, days } = query;
+	if (mode === 'cache') {
+		const totals = sumRows(rows);
+		const models = ranked(rows, r => (r.provider ? r.provider + ' / ' : '') + r.model);
+		const trend = dailyTotals(rows, now, Math.min(days, 14));
+		return { kind: 'analysis', subtitle: '缓存效益 · 近 ' + days + ' 天', summary: [{ label: '合计', totals }],
+			notes: cacheNotes(rows, totals), sections: [
+				{ title: '各模型命中率', header: '模型', rows: models },
+				{ title: '命中率趋势 · 近 ' + trend.length + ' 天', header: '日期', rows: trend },
+			] };
+	}
+	if (mode === 'provider') {
+		const providers = ranked(rows, r => r.provider || '未知');
+		const models = ranked(rows, r => (r.provider || '未知') + ' / ' + r.model);
+		return { kind: 'analysis', subtitle: '服务商 · 近 ' + days + ' 天', summary: [{ label: '合计', totals: sumRows(rows) }], notes: [],
+			sections: [{ title: '服务商费用排名', header: '服务商', rows: providers }, { title: '同名模型按服务商拆分', header: '服务商 / 模型', rows: models }] };
+	}
+	if (mode === 'sessions') {
+		const origins = new Map<string, Origin>();
+		const sessions = ranked(rows, r => {
+			if (r.origin) origins.set(r.origin.file, r.origin);
+			return r.origin?.file ?? '';
 		});
-		return [topLine, ...rows, bottomFrameBorder('', outerW, theme)];
+		const top = sessions.slice(0, 20);
+		for (const row of top) {
+			const origin = origins.get(row.label);
+			row.label = origin ? origin.session.replace(/[\x00-\x1f\x7f]/g, '').slice(-10) + ' · ' + projectLabel(origin.project) : '未知';
+		}
+		return { kind: 'analysis', subtitle: '会话排名 · 近 ' + days + ' 天', summary: [{ label: '合计', totals: sumRows(rows) }], notes: [],
+			sections: [{ title: '高消耗会话 · 前 20 / 共 ' + sessions.length, header: '会话 · 项目', rows: top }] };
+	}
+	if (mode === 'project') {
+		const { current } = query;
+		const selected = current ? rows.filter(r => r.origin?.project === origin?.project || r.origin?.file === origin?.file) : rows;
+		const projects = ranked(selected, r => r.origin?.project ?? '未知');
+		const names = new Map<string, number>();
+		for (const p of projects) {
+			const name = projectLabel(p.label);
+			names.set(name, (names.get(name) ?? 0) + 1);
+		}
+		for (const p of projects) {
+			const name = projectLabel(p.label);
+			p.label = names.get(name) === 1 ? name : p.label.replace(/[\x00-\x1f\x7f]/g, '');
+		}
+		return { kind: 'analysis', subtitle: (current ? '当前项目' : '项目排名') + ' · 近 ' + days + ' 天',
+			summary: [{ label: '合计', totals: sumRows(selected) }], notes: [],
+			sections: [{ title: '按费用排序', header: '项目', rows: projects }] };
+	}
+	return {
+		kind: 'daily', subtitle: '近 ' + days + ' 天',
+		summary: [{ label: '近' + days + '天合计', totals: sumRows(rows), highlight: true }],
+		days: dailyTotals(rows, now, days),
+	};
+}
+
+function overviewReport(mode: 'overview' | 'model', now: Date, { rows, obs }: SessionData): ReportModel {
+	const todayStart = startOfLocalDay(now);
+	const yesterday = startOfLocalDay(now, -1);
+	const week = startOfLocalDay(now, -6);
+	const today = emptyTotals();
+	const prior = emptyTotals();
+	const weekly = emptyTotals();
+	const total = emptyTotals();
+	for (const row of rows) {
+		addUsage(total, row);
+		if (row.ts >= week) addUsage(weekly, row);
+		if (row.ts >= todayStart) addUsage(today, row);
+		else if (row.ts >= yesterday) addUsage(prior, row);
+	}
+	const summary: MetricRow[] = [
+		{ label: '今日', totals: today, highlight: true, today: true },
+		{ label: '昨日', totals: prior },
+		{ label: '近 7 天', totals: weekly },
+		{ label: '近 30 天', totals: total, highlight: true },
+	];
+	const sortedModels = modelTotals(rows);
+	const totalModelCost = total.cost;
+	if (mode === 'model') {
+		return { kind: 'model', subtitle: '模型分析', summary, models: sortedModels, totalModelCost };
+	}
+	const dayRows = dailyTotals(rows, now, 14);
+	const upstream = buildUpstreamSummary(obs, rows);
+	return { kind: 'overview', subtitle: '总览 · 近 30 天', summary, days: dayRows, models: sortedModels.slice(0, 10), totalModelCost, ...(upstream.count > 0 ? { upstream } : {}) };
+}
+
+function widgetSnapshot(branch: BranchSnapshot, disk: SessionData, now: Date): WidgetSnapshot {
+	const today = mergeData(branch, disk, startOfLocalDay(now), startOfLocalDay(now, 1));
+	return { turn: branch.turn, session: sumRows(branch.rows), today: sumRows(today.rows), up: branch.latest };
+}
+
+// A branch-only query never scans the history directory. For other queries,
+// read the widest window once and deduplicate the two periods independently.
+async function queryReport(
+	store: ReturnType<typeof createUsageStore>, ctx: SessionContext, query: ReportQuery, now: Date,
+): Promise<{ report: ReportModel; incomplete?: boolean }> {
+	const branch = await store.branchData(ctx, query.mode === 'session');
+	if (query.mode === 'turn') {
+		return { report: { kind: 'turn', subtitle: '当前分支 · 最近一轮', summary: [{ label: '本轮', totals: branch.turn, highlight: true }] } };
+	}
+	if (query.mode === 'session') return { report: sessionReport(branch) };
+	if (query.mode === 'upstream' && query.scope === 'session') {
+		return { report: upstreamReport(branch, '当前分支', query.filter, query.limit) };
+	}
+	const period = query.mode === 'upstream'
+		? historyPeriod({ mode: 'daily', days: query.scope === 'today' ? 1 : 30 }, now)
+		: historyPeriod(query, now);
+	const disk = await store.readData(ctx, period.previous?.since ?? period.since);
+	const data = mergeData(branch, disk, period.since, period.until);
+	let report: ReportModel;
+	switch (query.mode) {
+		case 'upstream':
+			report = upstreamReport(data, query.scope === 'today' ? '今日' : '近 30 天', query.filter, query.limit);
+			break;
+		case 'today': case 'week': case 'month': case 'monthly': {
+			const range = period.previous;
+			const previous = range && sumRows(mergeData(branch, disk, range.since, range.until).rows);
+			report = calendarReport(query, now, period, data.rows, !!disk.incomplete, previous);
+			break;
+		}
+		case 'model': case 'overview':
+			report = overviewReport(query.mode, now, data);
+			break;
+		default:
+			report = rollingReport(query, now, data.rows, branch.origin);
+	}
+	return { report, incomplete: disk.incomplete };
+}
+
+function buildWidgetCard(snap: WidgetSnapshot, widgetMode: WidgetMode, width: number, theme: ThemeLike): string[] {
+	if (width <= 0) return [];
+	const outerW = width - 1;
+	const innerW = outerW - 6;
+	const b = theme.symbols.box;
+	const railFg = (s: string) => theme.fg('borderMuted', s);
+	const frameFg = (s: string) => theme.fg('border', s);
+
+	let badgePlain = '';
+	let badgeStyled = '';
+	if (snap.up) {
+		if (snap.up.reported && snap.up.requested && snap.up.reported !== snap.up.requested) {
+			badgePlain = `上游 ${snap.up.requested}→${snap.up.reported}`;
+			badgeStyled = theme.fg('warning', badgePlain);
+		} else if (snap.up.reported) {
+			badgePlain = `上游 ${snap.up.reported}`;
+			badgeStyled = theme.fg(snap.up.requested ? 'success' : 'dim', badgePlain);
+		} else {
+			badgePlain = '上游 未返回';
+			badgeStyled = theme.fg('dim', badgePlain);
+		}
+	}
+
+	const detailed = widgetMode === 'detailed';
+	const metrics: [string, Totals][] = [['会话', snap.session], ['今日', snap.today]];
+	if (detailed || widgetMode === 'compact') metrics.unshift(['本轮', snap.turn]);
+	if (widgetMode === 'compact') {
+		const parts = metrics.map(([label, v]) => label + ' ' + styleCost(theme, totalCost(v)));
+		const gap = theme.fg('dim', ' │ ');
+		const join = plainWidth(parts.join(gap)) <= width ? gap : ' ';
+		let line = '';
+		for (const part of [...parts, '缓存 ' + styleCache(theme, snap.session), badgeStyled]) {
+			if (!part) continue;
+			const next = line ? line + join + part : part;
+			if (plainWidth(next) <= width) line = next;
+		}
+		return [line || truncatePlain('本轮 ' + totalCost(snap.turn), width)];
+	}
+
+	const costs = metrics.map(([, v]) => totalCost(v));
+	const costWidth = maxCellWidth(costs, 1);
+	if (innerW < 5 + costWidth) {
+		return metrics.map(([label], i) => {
+			const cost = costs[i];
+			if (plainWidth(cost) > width) return truncatePlain(label, width);
+			return fitPlain(label, width - plainWidth(cost)) + styleCost(theme, cost);
+		});
+	}
+	const title = 'Token 用量';
+	const available = outerW - plainWidth(title) - 10;
+	if (plainWidth(badgePlain) > available) {
+		const mismatch = snap.up?.requested && snap.up.reported && snap.up.requested !== snap.up.reported;
+		badgePlain = mismatch ? '上游不一致' : '';
+		badgeStyled = theme.fg('warning', badgePlain);
+	}
+	const showBadge = badgePlain && plainWidth(badgePlain) <= available;
+	const fill = outerW - plainWidth(title) - (showBadge ? plainWidth(badgePlain) + 8 : 5);
+	const topLine = fill >= 1 ? frameFg(b.topLeft + b.horizontal + ' ') + theme.style('accent strong', title)
+		+ frameFg(' ' + b.horizontal.repeat(fill)) + (showBadge ? ' ' + badgeStyled + frameFg(' ' + b.horizontal) : '') + frameFg(b.topRight)
+		: topFrameBorder(title, '', outerW, theme);
+
+	// Select whole columns for all rows together. Never clip a currency value to fit a token column.
+	const columns = [
+		...(detailed ? [{ rank: 1, values: metrics.map(([, v]) => v.requests + ' 请求') }] : []),
+		{ rank: 3, values: metrics.map(([, v]) => '↑ ' + fmtTokens(v.input)) },
+		{ rank: 4, values: metrics.map(([, v]) => '↓ ' + fmtTokens(v.output)) },
+		{ rank: 2, values: metrics.map(([, v]) => theme.fg('muted', '缓存 ') + styleCache(theme, v)) },
+		{ rank: 0, values: costs.map(cost => styleCost(theme, cost)) },
+	].map(col => ({ ...col, width: maxCellWidth(col.values, 1) }));
+	let remaining = innerW - 4;
+	for (const col of [...columns].sort((a, b) => a.rank - b.rank)) {
+		if (remaining > col.width) remaining -= col.width + 1;
+		else col.width = 0;
+	}
+	const visible = columns.filter(col => col.width);
+	const gap = ' '.repeat(1 + Math.floor(remaining / visible.length));
+	const rows = metrics.map(([label], i) => {
+		const cells = visible.map(col => padLeftAnsi(col.values[i], col.width));
+		const text = theme.style('accent strong', label) + gap + cells.join(gap);
+		return railFg(b.vertical) + '  ' + padAnsi(text, innerW) + '  ' + railFg(b.vertical);
+	});
+	return [topLine, ...rows, bottomFrameBorder('', outerW, theme)];
+}
+
+export default function ccusageMeter(pi: ExtensionAPI) {
+	const profile = process.env.OMP_PROFILE;
+	const agentDir = profile && path.basename(profile) === profile && profile !== '..' && profile !== '.'
+		? path.join(os.homedir(), '.omp', 'profiles', profile, 'agent')
+		: process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.omp', 'agent');
+	const preferences = path.join(agentDir, 'ccusage.json');
+	let placement: Placement = 'aboveEditor';
+	let widgetMode: WidgetMode = 'standard';
+	let preferenceWarning = false;
+	try {
+		const saved: unknown = JSON.parse(fs.readFileSync(preferences, 'utf8'));
+		if (saved && typeof saved === 'object' && 'placement' in saved &&
+			(saved.placement === 'aboveEditor' || saved.placement === 'belowEditor' || saved.placement === 'off')) {
+			placement = saved.placement;
+			if ('mode' in saved && (saved.mode === 'compact' || saved.mode === 'standard' || saved.mode === 'detailed')) widgetMode = saved.mode;
+		} else preferenceWarning = true;
+	} catch (error) {
+		preferenceWarning = (error as NodeJS.ErrnoException).code !== 'ENOENT';
+	}
+	let generation = 0;
+	const store = createUsageStore(agentDir);
+
+	function invalidateLogs() {
+		generation++;
+		store.invalidateLogs();
 	}
 
 	async function renderWidget(ctx: ExtensionContext, force = false): Promise<void> {
 		const ticket = ++generation;
 		if (!ctx.hasUI || placement === 'off') return;
-		const root = sessionsRoot(ctx);
 		const now = new Date();
-		const midnight = startOfLocalDay(now);
-		if (force || !todayCache || todayCache.root !== root || todayCache.midnight !== midnight || now.getTime() - todayCache.scanned >= 15_000) {
-			const data = await readData(root, midnight);
-			if (generation !== ticket) return;
-			todayCache = { root, midnight, scanned: now.getTime(), data };
-		}
-		const branch = await branchData(ctx);
+		const disk = await store.readToday(ctx, now, force);
 		if (generation !== ticket) return;
-		const s = sumRows(branch.rows);
-		const t = sumRows(mergeData(branch, todayCache.data, midnight, startOfLocalDay(now, 1)).rows);
-		const up = branch.latest;
-		const snap = { turn: branch.turn, s, t, ...(up ? { up } : {}) };
+		const branch = await store.branchData(ctx);
+		if (generation !== ticket) return;
+		const snap = widgetSnapshot(branch, disk, now);
 		ctx.ui.setWidget(WIDGET_KEY, (_ui, theme) => ({
-			render: (width: number) => buildWidgetCard(snap, width, theme),
+			render: (width: number) => buildWidgetCard(snap, widgetMode, width, theme),
 		}), { placement });
-	}
-
-	async function buildReport(ctx: ExtensionContext, mode: string, arg?: string, options: string[] = []): Promise<ReportModel> {
-		const daysArg = Number(arg);
-		const now = new Date();
-		const todayStart = startOfLocalDay(now);
-		const branch = await branchData(ctx, mode === 'session');
-		if (mode === 'upstream') {
-			const filter = options.find(s => s === 'mismatch' || s === 'missing');
-			const limit = Math.min(Number(options.find(s => /^\d+$/.test(s)) ?? 15), 200);
-			if (options.includes('session')) return upstreamReport(branch, '当前分支', filter, limit);
-			const today = options.includes('today');
-			const start = today ? todayStart : startOfLocalDay(now, -29);
-			const disk = await readData(sessionsRoot(ctx), start);
-			if (disk.incomplete && ctx.hasUI) ctx.ui.notify('部分会话日志无法读取，统计可能不完整', 'warning');
-			return upstreamReport(mergeData(branch, disk, start, startOfLocalDay(now, 1)), today ? '今日' : '近 30 天', filter, limit);
-		}
-		if (mode === 'turn') return { kind: 'turn', subtitle: '当前分支 · 最近一轮', summary: [{ label: '本轮', totals: branch.turn, highlight: true }] };
-		if (mode === 'session') {
-			const totals = sumRows(branch.rows);
-			const n = branch.turns;
-			const perTurn = Array.from({ length: n }, (_, i) => ({ label: '第 ' + (i + 1) + ' 轮', totals: sumRows([]) }));
-			const attributed = sumRows([]);
-			for (const r of branch.rows) if (r.turn && r.turn <= n) {
-				addUsage(perTurn[r.turn - 1].totals, r);
-				addUsage(attributed, r);
-			}
-			perTurn.sort((a, b) => b.totals.cost - a.totals.cost);
-			const avg = n ? totalCost({ ...attributed, cost: attributed.cost / n }) : '—';
-			const peak = perTurn[0];
-			const notes = [
-				`用户轮次 ${n} · 每轮请求 ${n ? (attributed.requests / n).toFixed(1) : '—'} · 每轮费用 ${avg}`,
-				`缓存读取 ${fmtTokens(totals.cacheRead)} · 写入 ${fmtTokens(totals.cacheWrite)}`,
-				'单轮峰值 ' + (peak && !attributed.unknownCosts ? peak.label + ' · ' + totalCost(peak.totals) : '—'),
-			];
-			if (totals.requests !== attributed.requests) notes.push('未归入轮次的请求 ' + (totals.requests - attributed.requests));
-			return { kind: 'analysis', subtitle: '当前会话 · 当前分支', summary: [{ label: '会话', totals }, { label: '本轮', totals: branch.turn }], notes,
-				sections: [{ title: '高消耗轮次 · 前 10', header: '轮次', rows: perTurn.slice(0, 10) }] };
-		}
-		const tomorrow = startOfLocalDay(now, 1);
-		const days = daysArg && daysArg >= 1 ? Math.min(Math.floor(daysArg), 365) : 30;
-		const months = mode === 'monthly' ? Math.min(daysArg || 6, 36) : 1;
-		const month = mode === 'month' && arg ? new Date(arg + '-01T00:00:00') : monthStart(now, 1 - months);
-		const weekOffset = (now.getDay() + 6) % 7;
-		const since = mode === 'week' ? startOfLocalDay(now, -weekOffset)
-			: mode === 'month' || mode === 'monthly' ? month.getTime()
-			: startOfLocalDay(now, mode === 'today' ? 0 : dayCommands.has(mode) ? 1 - days : -29);
-		const until = mode === 'month' ? Math.min(tomorrow, monthStart(month, 1).getTime()) : tomorrow;
-		const compareDays = mode === 'today' ? 1 : mode === 'week' ? 7 : 0;
-		const historical = mode === 'month' && until < tomorrow;
-		const previousStart = compareDays ? startOfLocalDay(new Date(since), -compareDays)
-			: mode === 'month' && !historical ? monthStart(month, -1).getTime() : since;
-		const disk = await readData(sessionsRoot(ctx), previousStart);
-		if (disk.incomplete && ctx.hasUI) ctx.ui.notify('部分会话日志无法读取，统计可能不完整', 'warning');
-		const { rows, obs } = mergeData(branch, disk, since, previousStart < since ? now.getTime() + 1 : until);
-		const comparisonRows: MetricRow[] = [];
-		const notes: string[] = [];
-		if (previousStart < since) {
-			const cutoff = new Date(now);
-			if (compareDays) cutoff.setDate(now.getDate() - compareDays);
-			else cutoff.setMonth(now.getMonth() - 1);
-			// E.g. March 31 vs February: compare only the first 28/29 complete days.
-			const shorter = cutoff.getTime() >= since;
-			const end = shorter ? since : cutoff.getTime() + 1;
-			const previous = sumRows(mergeData(branch, disk, previousStart, end).rows);
-			let current = sumRows(rows);
-			if (shorter) {
-				const daysInPrevious = new Date(since - 1).getDate();
-				const commonEnd = startOfLocalDay(month, daysInPrevious);
-				current = sumRows(rows.filter(r => r.ts < commonEnd));
-				comparisonRows.push({ label: '本月同期', totals: current });
-				notes.push('同期只比较前 ' + daysInPrevious + ' 个完整自然日');
-			} else notes.push('同期截止 ' + String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0'));
-			comparisonRows.push({ label: mode === 'today' ? '昨日同期' : mode === 'week' ? '上周同期' : '上月同期', totals: previous });
-			notes.push(comparison(current, previous));
-		}
-		if (mode === 'week' || mode === 'month' || mode === 'monthly') {
-			const monthly = mode === 'monthly';
-			const label = monthly ? '近 ' + months + ' 个月' : mode === 'week' ? '本周' : monthKey(month);
-			const end = new Date(until - 1);
-			let periods: MetricRow[];
-			if (monthly) {
-				periods = Array.from({ length: months }, (_, i) => ({ label: monthKey(monthStart(now, -i)), totals: sumRows([]) }));
-				for (const row of rows) {
-					const d = new Date(row.ts);
-					const i = 12 * (now.getFullYear() - d.getFullYear()) + now.getMonth() - d.getMonth();
-					addUsage(periods[i].totals, row);
-				}
-			} else {
-				periods = dailyTotals(rows, end, mode === 'week' ? weekOffset + 1 : end.getDate());
-				periods[0].today = until === tomorrow;
-			}
-			const totals = sumRows(rows);
-			if (mode === 'month') {
-				const length = new Date(monthStart(month, 1).getTime() - 1).getDate();
-				const elapsed = historical ? length : now.getDate() - 1 + (now.getTime() - todayStart) / (tomorrow - todayStart);
-				const reliable = elapsed > 0 && !totals.unknownCosts && !disk.incomplete;
-				const daily = reliable ? totals.cost / elapsed : undefined;
-				notes.push('日均费用 ' + (daily === undefined ? '—' : fmtCost(daily)) + (historical ? '' : ' · 预计全月 ' + (daily === undefined ? '—' : fmtCost(daily * length))));
-			}
-			return { kind: 'analysis', subtitle: label + ' · 自然周期', summary: [{ label, totals }, ...comparisonRows],
-				notes: [localDayKey(since) + ' 至 ' + localDayKey(until - 1), ...notes],
-				sections: [{ title: monthly ? '每月明细' : '每日明细', header: monthly ? '月份' : '日期', rows: periods }] };
-		}
-		if (mode === 'cache') {
-			const totals = sumRows(rows);
-			const models = ranked(rows, r => (r.provider ? r.provider + ' / ' : '') + r.model);
-			const trend = dailyTotals(rows, now, Math.min(days, 14));
-			return { kind: 'analysis', subtitle: '缓存效益 · 近 ' + days + ' 天', summary: [{ label: '合计', totals }],
-				notes: cacheNotes(rows, totals), sections: [
-					{ title: '各模型命中率', header: '模型', rows: models },
-					{ title: '命中率趋势 · 近 ' + trend.length + ' 天', header: '日期', rows: trend },
-				] };
-		}
-		if (mode === 'provider') {
-			const providers = ranked(rows, r => r.provider || '未知');
-			const models = ranked(rows, r => (r.provider || '未知') + ' / ' + r.model);
-			return { kind: 'analysis', subtitle: '服务商 · 近 ' + days + ' 天', summary: [{ label: '合计', totals: sumRows(rows) }], notes: [],
-				sections: [{ title: '服务商费用排名', header: '服务商', rows: providers }, { title: '同名模型按服务商拆分', header: '服务商 / 模型', rows: models }] };
-		}
-		if (mode === 'sessions') {
-			const origins = new Map<string, Origin>();
-			const sessions = ranked(rows, r => {
-				if (r.origin) origins.set(r.origin.file, r.origin);
-				return r.origin?.file ?? '';
-			});
-			const top = sessions.slice(0, 20);
-			for (const row of top) {
-				const origin = origins.get(row.label);
-				row.label = origin ? origin.session.replace(/[\x00-\x1f\x7f]/g, '').slice(-10) + ' · ' + projectLabel(origin.project) : '未知';
-			}
-			return { kind: 'analysis', subtitle: '会话排名 · 近 ' + days + ' 天', summary: [{ label: '合计', totals: sumRows(rows) }], notes: [],
-				sections: [{ title: '高消耗会话 · 前 20 / 共 ' + sessions.length, header: '会话 · 项目', rows: top }] };
-		}
-		if (mode === 'project') {
-			const current = arg === 'current';
-			const selected = current ? rows.filter(r => r.origin?.project === branch.origin?.project || r.origin?.file === branch.origin?.file) : rows;
-			const projects = ranked(selected, r => r.origin?.project ?? '未知');
-			const names = new Map<string, number>();
-			for (const p of projects) {
-				const name = projectLabel(p.label);
-				names.set(name, (names.get(name) ?? 0) + 1);
-			}
-			for (const p of projects) {
-				const name = projectLabel(p.label);
-				p.label = names.get(name) === 1 ? name : p.label.replace(/[\x00-\x1f\x7f]/g, '');
-			}
-			return { kind: 'analysis', subtitle: (current ? '当前项目' : '项目排名') + ' · 近 ' + days + ' 天',
-				summary: [{ label: '合计', totals: sumRows(selected) }], notes: [],
-				sections: [{ title: '按费用排序', header: '项目', rows: projects }] };
-		}
-		const groupBy = (rows: UsageRow[], keyFn: (r: UsageRow) => string) => {
-			const map = new Map<string, UsageRow[]>();
-			for (const r of rows) {
-				const k = keyFn(r);
-				const list = map.get(k);
-				if (list) list.push(r);
-				else map.set(k, [r]);
-			}
-			return map;
-		};
-		const sortModels = (rows: UsageRow[]): ModelMetric[] =>
-			[...groupBy(rows, (r) => r.model).entries()]
-				.map(([m, rs]) => ({ model: m, totals: sumRows(rs) }))
-				.sort((a, b) => b.totals.cost - a.totals.cost);
-
-		if (mode === 'today') {
-			const models = sortModels(rows);
-			const buckets = groupBy(rows, (r) => String(Math.floor(new Date(r.ts).getHours() / 5) * 5));
-			const bucketRows: MetricRow[] = [...buckets.entries()]
-				.sort((a, b) => Number(a[0]) - Number(b[0]))
-				.map(([b, rs]) => {
-					const end = Math.min(Number(b) + 5, 24);
-					const label = `${b.padStart(2, '0')}:00-${String(end).padStart(2, '0')}:00`;
-					return { label, totals: sumRows(rs) };
-				});
-			const todayTotal = sumRows(rows);
-			return {
-				kind: 'today',
-				subtitle: localDayKey(todayStart),
-				summary: [{ label: '今日合计', totals: todayTotal, highlight: true }, ...comparisonRows], notes,
-				models,
-				buckets: bucketRows,
-				totalModelCost: todayTotal.cost,
-			};
-		}
-
-
-		if (mode === 'daily') {
-			const dayRows = dailyTotals(rows, now, days);
-			return {
-				kind: 'daily',
-				subtitle: `近 ${days} 天`,
-				summary: [{ label: `近${days}天合计`, totals: sumRows(rows), highlight: true }],
-				days: dayRows,
-			};
-		}
-
-		const yesterday = startOfLocalDay(now, -1);
-		const week = startOfLocalDay(now, -6);
-		const summary: MetricRow[] = [
-			{ label: '今日', totals: sumRows(rows.filter((r) => r.ts >= todayStart)), highlight: true, today: true },
-			{ label: '昨日', totals: sumRows(rows.filter((r) => r.ts >= yesterday && r.ts < todayStart)) },
-			{ label: '近 7 天', totals: sumRows(rows.filter((r) => r.ts >= week)) },
-			{ label: '近 30 天', totals: sumRows(rows), highlight: true },
-		];
-		const sortedModels = sortModels(rows);
-		const totalModelCost = sumRows(rows).cost;
-
-		if (mode === 'model') {
-			return { kind: 'model', subtitle: '模型分析', summary, models: sortedModels, totalModelCost };
-		}
-		const dayRows = dailyTotals(rows, now, 14);
-		const upstream = buildUpstreamSummary(obs, rows);
-		return { kind: 'overview', subtitle: '总览 · 近 30 天', summary, days: dayRows, models: sortedModels.slice(0, 10), totalModelCost, ...(upstream.count > 0 ? { upstream } : {}) };
 	}
 
 	pi.registerMessageRenderer('ccusage-report', (msg, _opts, theme) => ({
@@ -1769,7 +1899,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			}
 			// Enter accepts the highlighted suggestion. A valid alias or number must submit as typed.
 			if (extra !== undefined || (arg === undefined && (aliases.has(name) || commands.some(([cmd]) => cmd === name)))) return null;
-			let options: string[][];
+			let options: readonly (readonly string[])[];
 			if (arg === undefined) options = commands;
 			else if (sub === 'widget') options = widgetOptions;
 			else if (sub === 'month' || sub === 'monthly') {
@@ -1779,8 +1909,9 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 					: [3, 6, 12, 24, 36].map(n => [String(n), '近 ' + n + ' 个月']);
 			}
 			else if (dayCommands.has(sub)) {
-				options = [...(selectors.get(sub) ?? [])];
-				if (!arg) for (const n of [7, 14, 30, 90, 365]) options.push([String(n), '最近 ' + n + ' 天']);
+				const suggestions = [...(selectors.get(sub) ?? [])];
+				if (!arg) for (const n of [7, 14, 30, 90, 365]) suggestions.push([String(n), '最近 ' + n + ' 天']);
+				options = suggestions;
 			} else return null;
 			const items = options.filter(([word]) => word.startsWith(arg ?? name)).map(([word, description]) => ({
 				value: arg === undefined ? word : name + ' ' + word, label: word, description,
@@ -1789,8 +1920,9 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		},
 		async handler(args, ctx) {
 			const parts = args.trim().toLowerCase().split(/\s+/);
-			const sub = aliases.get(parts[0]) ?? parts[0];
-			if (sub && !commands.some(([name]) => name === sub)) {
+			const name = aliases.get(parts[0]) ?? parts[0];
+			const sub = commands.find(([command]) => command === name)?.[0] ?? '';
+			if (name && !sub) {
 				ctx.ui.notify('未知用量命令，请查看 /ccusage help', 'warning');
 				return;
 			}
@@ -1821,11 +1953,8 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			if (sub === 'refresh') {
 				invalidateLogs();
 				const ticket = generation;
-				const root = sessionsRoot(ctx);
-				const midnight = startOfLocalDay(new Date());
-				const data = await readData(root, midnight);
+				const data = await store.readToday(ctx, new Date(), true);
 				if (generation !== ticket) return;
-				todayCache = { root, midnight, scanned: Date.now(), data };
 				await renderWidget(ctx);
 				if (data.incomplete) ctx.ui.notify('部分会话日志无法读取，统计可能不完整', 'warning');
 				else ctx.ui.notify('用量缓存已刷新');
@@ -1873,7 +2002,9 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				}
 				return;
 			}
-			const report = await buildReport(ctx, sub || 'overview', parts[1], upstreamArgs);
+			const request = reportQuery(sub || 'overview', parts[1], upstreamArgs);
+			const { report, incomplete } = await queryReport(store, ctx, request, new Date());
+			if (incomplete && ctx.hasUI) ctx.ui.notify('部分会话日志无法读取，统计可能不完整', 'warning');
 			await displayReport(renderPlainFallback(report), report);
 		},
 	});
@@ -1882,7 +2013,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		try { await renderWidget(ctx, force); } catch { /* widget must never break a session event */ }
 	};
 	const resetBranch = (_e: unknown, ctx: ExtensionContext) => {
-		cursor = undefined;
+		store.resetBranch();
 		return refresh(ctx, true);
 	};
 	pi.on('session_start', (event, ctx) => {
