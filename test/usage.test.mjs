@@ -49,6 +49,7 @@ function fixture(t, palette = theme) {
 	load();
 	return {
 		home, file, branch, ctx, notifications, load,
+		command() { const instance = command; return args => instance.handler(args, ctx); },
 		event: (name, e = {}) => events[name](e, ctx),
 		widget: (width = 96) => card?.render(width).join('\n'),
 		placement: () => placement,
@@ -1035,6 +1036,55 @@ test('widget settings persist across reload, invalid commands leave the last cho
 			assert.equal(f.widget(), undefined);
 		} else assert.match(f.widget(), /Token 用量/);
 	}
+});
+
+test('two loaded windows merge budgets, individual alerts and independent widget fields', async t => {
+	const f = fixture(t);
+	const file = path.join(f.home, 'ccusage.json');
+	fs.writeFileSync(file, '{"future":{"option":true}}');
+	const other = f.command();
+	f.load();
+	await f.run('config budget set Cloud 10 3');
+	await other('budget set cloud 5 -');
+	await f.run('alerts daily 8');
+	await other('config alerts cache 70 3');
+	await f.run('widget off');
+	await other('config widget compact');
+	assert.equal(f.placement(), undefined);
+	assert.deepEqual(JSON.parse(fs.readFileSync(file)), {
+		future: { option: true }, placement: 'off', mode: 'compact',
+		budgets: { Cloud: { limit: 10, subscription: 3 }, cloud: { limit: 5 } },
+		alerts: { daily: 8, cache: { percent: 70, consecutive: 3 } },
+	});
+	await other('budget set Third 7 -');
+	await f.run('budget remove Third');
+	await other('alerts turn 3');
+	await f.run('alerts daily off');
+	await other('widget below');
+	await f.run('config');
+	assert.equal(f.placement(), 'belowEditor');
+	assert.match(f.plain(), /下方 · compact[\s\S]*单轮费用 \$3.00[\s\S]*今日费用 关闭[\s\S]*连续 3 次低于 70%/);
+	assert.doesNotMatch(f.plain(), /Third/);
+});
+
+test('busy settings reject normal and confirmed writes without removing another writer’s lock', async t => {
+	const f = fixture(t);
+	await f.run('widget below');
+	await f.run('alerts requests 2');
+	const file = path.join(f.home, 'ccusage.json');
+	const snapshot = () => [file, file + '.bak'].map(p => fs.readFileSync(p, 'utf8'));
+	const before = snapshot();
+	fs.mkdirSync(file + '.lock');
+	f.ctx.ui.confirm = async () => true;
+	for (const action of ['config widget off', 'alerts off', 'budget set X 1 -', 'config reset', 'config restore']) {
+		await f.run(action);
+		assert.match(f.notifications.at(-1), /请重试/);
+		assert.deepEqual(snapshot(), before);
+		assert.equal(f.placement(), 'belowEditor');
+	}
+	fs.rmdirSync(file + '.lock');
+	await f.run('widget off');
+	assert.equal(JSON.parse(snapshot()[0]).placement, 'off');
 });
 
 test('unified settings preserve legacy choices, reset only on consent, and restore previous preferences', async t => {
