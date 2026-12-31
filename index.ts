@@ -22,6 +22,7 @@ const commands = [
 	['upstream', '上游统计 · 条数默认 15，上限 200'],
 	['widget', '设置常驻卡片位置和显示模式'],
 	['efficiency', '当前分支效率、上下文与压缩变化'],
+	['alerts', '设置本地用量提醒 · 默认关闭'],
 	['refresh', '丢弃用量缓存并重新统计'],
 	['help', '查看使用帮助'],
 ] as const;
@@ -1295,6 +1296,7 @@ function isReportModel(v: unknown): v is ReportModel {
 
 type SessionContext = Pick<ExtensionContext, 'sessionManager' | 'cwd'>;
 interface BranchSnapshot extends SessionData {
+	currentTurnId?: string;
 	turn: Totals;
 	turns: number;
 	latest?: ObsRow;
@@ -1421,7 +1423,7 @@ function createUsageStore(agentDir: string) {
 		}
 		cursor.index = entries.length;
 		cursor.id = entries.at(-1)?.id ?? '';
-		const { data, turn, turns, priorChildren } = cursor;
+		const { data, turn, turns, priorChildren, current: activeTurn } = cursor;
 		const cache = logs;
 		const childTurns = analyzeTurns && data.children ? new Map(data.children) : undefined;
 		const latest = data.obs.at(-1);
@@ -1433,7 +1435,7 @@ function createUsageStore(agentDir: string) {
 		if (current.size) await includeChildren(cache, extra, current, { childTurns });
 		const totals = turn === undefined ? emptyTotals() : sumRows(mergeData({ rows: active, obs: [] }, extra, 0).rows);
 		if (priorChildren) await includeChildren(cache, extra, new Set(priorChildren), { childTurns });
-		return { ...(extra.rows.length || extra.obs.length ? mergeData(branch, extra, 0) : branch), turn: totals, turns, latest, origin: data.origin, missingChildren: extra.missingChildren };
+		return { ...(extra.rows.length || extra.obs.length ? mergeData(branch, extra, 0) : branch), turn: totals, turns, currentTurnId: activeTurn?.turnId, latest, origin: data.origin, missingChildren: extra.missingChildren };
 	}
 
 	function sessionsRoot(ctx: SessionContext): string {
@@ -2490,6 +2492,136 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 	}, { overlay: true, fullscreen: true });
 }
 
+interface AlertRules {
+	requests?: number;
+	turn?: number;
+	daily?: number;
+	cache?: { percent: number; consecutive: number };
+	upstream?: boolean;
+	cooldown?: number;
+}
+
+function positive(value: unknown): value is number {
+	return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function validAlerts(value: unknown): value is AlertRules {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+	const r = value as AlertRules;
+	return (r.requests === undefined || positive(r.requests) && Number.isSafeInteger(r.requests)) &&
+		(r.turn === undefined || positive(r.turn)) && (r.daily === undefined || positive(r.daily)) &&
+		(r.cache === undefined || !!r.cache && positive(r.cache.percent) && r.cache.percent <= 100 &&
+			Number.isSafeInteger(r.cache.consecutive) && r.cache.consecutive >= 2) &&
+		(r.upstream === undefined || typeof r.upstream === 'boolean') &&
+		(r.cooldown === undefined || positive(r.cooldown) && Number.isSafeInteger(r.cooldown));
+}
+
+const alertOptions = [
+	['requests', '单轮请求数 N'], ['turn', '单轮费用 USD'], ['daily', '今日费用 USD'],
+	['cache', '命中率下限百分数 连续次数'], ['upstream', '上游模型变化 on | off'],
+	['cooldown', '同类提醒冷却秒数'], ['off', '关闭全部提醒'],
+];
+
+function nextAlerts(previous: AlertRules, args: string[]): AlertRules | undefined {
+	const [rule, raw, consecutive] = args;
+	if (rule === 'off' && args.length === 1) return {};
+	if (args.length < 2 || args.length > 3 || !alertOptions.some(([key]) => key === rule) || rule === 'off') return;
+	const next = { ...previous };
+	if (raw === 'off' && args.length === 2 && rule !== 'cooldown') delete next[rule as keyof AlertRules];
+	else if (rule === 'upstream') {
+		if (args.length !== 2 || raw !== 'on') return;
+		next.upstream = true;
+	} else {
+		if (!/^\d+(?:\.\d+)?$/.test(raw)) return;
+		if (rule === 'cache') {
+			if (!/^\d+$/.test(consecutive)) return;
+			next.cache = { percent: Number(raw), consecutive: Number(consecutive) };
+		} else {
+			if (args.length !== 2) return;
+			Object.assign(next, { [rule]: Number(raw) });
+		}
+	}
+	return validAlerts(next) ? next : undefined;
+}
+
+function alertStatus(r: AlertRules): string {
+	return ['本地提醒 · /ccusage alerts <规则> <值>，单项或全部用 off 关闭',
+		'requests 单轮请求 ' + (r.requests ?? '关闭') + ' · turn 单轮费用 ' + (r.turn ? fmtCost(r.turn) : '关闭'),
+		'daily 今日费用 ' + (r.daily ? fmtCost(r.daily) : '关闭') + ' · upstream 上游变化 ' + (r.upstream ? '开启' : '关闭'),
+		'cache 低命中 ' + (r.cache ? '连续 ' + r.cache.consecutive + ' 次低于 ' + r.cache.percent + '%' : '关闭') + ' · cooldown 冷却 ' + (r.cooldown ?? 300) + ' 秒',
+		'示例：/ccusage alerts cache 60 3 · /ccusage alerts upstream on'].join('\n');
+}
+
+function createAlertMonitor() {
+	const events = new Set<string>();
+	const last = new Map<string, number>();
+	return (rules: AlertRules, branch: BranchSnapshot, today: Totals | undefined, now: Date) => {
+		const messages: string[] = [];
+		const session = branch.origin?.file || branch.origin?.session || '';
+		function emit(rule: string, event: string, text: string) {
+			const key = rule + '\0' + event;
+			if (events.has(key)) return;
+			events.add(key);
+			const previous = last.get(rule);
+			if (previous !== undefined && +now - previous < (rules.cooldown ?? 300) * 1000) return;
+			last.set(rule, +now);
+			messages.push(text);
+		}
+		const turn = session + '\0' + (branch.currentTurnId || branch.turns);
+		if (rules.requests && branch.turn.requests >= rules.requests) emit('requests', turn, '本轮 ' + branch.turn.requests + ' 请求');
+		if (rules.turn && branch.turn.cost >= rules.turn) emit('turn', turn, '本轮费用 ' + totalCost(branch.turn));
+		if (rules.daily && today && today.cost >= rules.daily) emit('daily', localDayKey(+now), '今日费用 ' + totalCost(today));
+		if (rules.cache || rules.upstream) {
+			let current: UsageRow | undefined;
+			for (let i = branch.rows.length - 1; i >= 0; i--) {
+				const r = branch.rows[i];
+				if (!r.child && !r.auxiliary) { current = r; break; }
+			}
+			if (!current) return messages;
+			if (rules.cache) {
+				let count = 0, start = '';
+				for (let i = branch.rows.length - 1; i >= 0; i--) {
+					const r = branch.rows[i];
+					if (r.child || r.auxiliary) continue;
+					if (r.provider !== current.provider || r.model !== current.model) break;
+					const input = totalInput(r.usage);
+					if (!input || r.usage.cacheRead * 100 >= rules.cache.percent * input) break;
+					count++;
+					start = r.responseId || r.entryId || '';
+				}
+				if (start && count >= rules.cache.consecutive) emit('cache', session + '\0' + start, '连续 ' + count + ' 次缓存命中率低于 ' + rules.cache.percent + '%');
+			}
+			if (rules.upstream && current.responseId) {
+				const capture = branch.obs.find(o => o.responseId === current?.responseId);
+				if (capture?.requested && capture.reported) {
+					const seen = new Map(branch.obs.map(o => [o.responseId, o]));
+					for (let i = branch.rows.length - 1; i >= 0; i--) {
+						const r = branch.rows[i];
+						if (r === current || r.auxiliary || r.child || !r.responseId || r.provider !== current.provider) continue;
+						const prev = seen.get(r.responseId);
+						if (!prev?.reported || prev.requested !== capture.requested) continue;
+						if (prev.reported !== capture.reported) emit('upstream', current.responseId, '上游变化 ' + prev.reported + ' → ' + capture.reported);
+						break;
+					}
+				}
+			}
+		}
+		return messages;
+	};
+}
+
+function readPreferences(file: string): Record<string, unknown> {
+	try {
+		const value: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+		if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid ccusage settings');
+		return value as Record<string, unknown>;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+		throw error;
+	}
+}
+
+
 export default function ccusageMeter(pi: ExtensionAPI) {
 	const profile = process.env.OMP_PROFILE;
 	const agentDir = profile && path.basename(profile) === profile && profile !== '..' && profile !== '.'
@@ -2499,15 +2631,28 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 	let placement: Placement = 'aboveEditor';
 	let widgetMode: WidgetMode = 'standard';
 	let preferenceWarning = false;
+	let alerts: AlertRules = {};
 	try {
-		const saved: unknown = JSON.parse(fs.readFileSync(preferences, 'utf8'));
-		if (saved && typeof saved === 'object' && 'placement' in saved &&
-			(saved.placement === 'aboveEditor' || saved.placement === 'belowEditor' || saved.placement === 'off')) {
-			placement = saved.placement;
-			if ('mode' in saved && (saved.mode === 'compact' || saved.mode === 'standard' || saved.mode === 'detailed')) widgetMode = saved.mode;
-		} else preferenceWarning = true;
-	} catch (error) {
-		preferenceWarning = (error as NodeJS.ErrnoException).code !== 'ENOENT';
+		const saved = readPreferences(preferences);
+		if (saved.placement === 'aboveEditor' || saved.placement === 'belowEditor' || saved.placement === 'off') placement = saved.placement;
+		else if (saved.placement !== undefined) preferenceWarning = true;
+		if (saved.mode === 'compact' || saved.mode === 'standard' || saved.mode === 'detailed') widgetMode = saved.mode;
+		if (validAlerts(saved.alerts)) alerts = saved.alerts;
+		else if (saved.alerts !== undefined) preferenceWarning = true;
+	} catch { preferenceWarning = true; }
+
+	function savePreferences(patch: Record<string, unknown>): boolean {
+		const temp = `${preferences}.${process.pid}.tmp`;
+		try {
+			const updated = { ...readPreferences(preferences), ...patch };
+			fs.mkdirSync(agentDir, { recursive: true });
+			fs.writeFileSync(temp, JSON.stringify(updated) + '\n', { mode: 0o600 });
+			fs.renameSync(temp, preferences);
+			return true;
+		} catch {
+			try { fs.unlinkSync(temp); } catch { /* No writable temporary file. */ }
+			return false;
+		}
 	}
 	let generation = 0;
 	const store = createUsageStore(agentDir);
@@ -2569,6 +2714,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			let options: readonly (readonly string[])[];
 			if (arg === undefined) options = commands;
 			else if (sub === 'widget') options = widgetOptions;
+			else if (sub === 'alerts') options = alertOptions;
 			else if (sub === 'month' || sub === 'monthly') {
 				if (arg) return null;
 				const now = new Date();
@@ -2595,6 +2741,15 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			}
 			if (sub === 'month' && parts[1] && (!/^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(parts[1]) || parts[1] > monthKey(new Date()))) {
 				ctx.ui.notify('用法：/ccusage month [YYYY-MM]，不能晚于本月', 'warning');
+				return;
+			}
+			if (sub === 'alerts') {
+				if (parts.length === 1) return displayReport(alertStatus(alerts));
+				const next = nextAlerts(alerts, parts.slice(1));
+				if (!next) return ctx.ui.notify('用法：/ccusage alerts requests N | turn USD | daily USD | cache 百分数 连续次数 | upstream on | cooldown 秒 | off', 'warning');
+				if (!savePreferences({ alerts: next })) return ctx.ui.notify('无法保存提醒设置，原设置未改变', 'warning');
+				alerts = next;
+				ctx.ui.notify('用量提醒设置已保存');
 				return;
 			}
 			const numeric = dayCommands.has(sub) || sub === 'monthly';
@@ -2640,6 +2795,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 					'/ccusage  用量总览 · 近 30 天',
 					...commands.map(([name, description]) => '  ' + name + (dayCommands.has(name) || name === 'upstream' || name === 'monthly' ? ' [N]' : name === 'month' ? ' [YYYY-MM]' : '') + '  ' + description),
 					'  up [today|session] [mismatch|missing] [N] · 不一致 / 未返回',
+					'  alerts requests N | turn USD | daily USD | cache 百分数 连续次数 | upstream on | cooldown 秒 | off',
 					'/ccusage widget <选项>  当前：' + widgetMode + ' · ' + placement,
 					...widgetOptions.map(([name, description]) => '  ' + name + '  ' + description),
 					'别名：ui = dashboard · 今日 = today · day = daily · up = upstream · ? = help',
@@ -2657,14 +2813,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 					ctx.ui.notify('用法：/ccusage widget above | below | off | compact | standard | detailed', 'warning');
 					return;
 				}
-				const temp = `${preferences}.${process.pid}.tmp`;
-				try {
-					fs.mkdirSync(agentDir, { recursive: true });
-					fs.writeFileSync(temp, JSON.stringify({ placement, mode: widgetMode }) + '\n', { mode: 0o600 });
-					fs.renameSync(temp, preferences);
-					preferenceWarning = false;
-				} catch {
-					try { fs.unlinkSync(temp); } catch { /* no writable temporary file */ }
+				if (!savePreferences({ placement, mode: widgetMode })) {
 					ctx.ui.notify('用量卡片设置仅本次生效，无法保存到 ' + preferences, 'warning');
 				}
 				if (placement === 'off') {
@@ -2693,7 +2842,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 	};
 	pi.on('session_start', (event, ctx) => {
 		if (preferenceWarning && ctx.hasUI) {
-			ctx.ui.notify('无法读取 ccusage.json，已使用默认卡片位置', 'warning');
+			ctx.ui.notify('无法读取 ccusage.json 中的部分设置，已使用默认值', 'warning');
 			preferenceWarning = false;
 		}
 		return resetBranch(event, ctx);
@@ -2708,7 +2857,20 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 	pi.on('session_tree', rebuild);
 	pi.on('session_compact', rebuild);
 	pi.on('session_shutdown', invalidateLogs);
-	pi.on('turn_end', (_e, ctx) => refresh(ctx));
+	const monitor = createAlertMonitor();
+	pi.on('turn_end', async (_event, ctx) => {
+		const rules = alerts;
+		if (!ctx.hasUI || !(rules.requests || rules.turn || rules.daily || rules.cache || rules.upstream)) return refresh(ctx);
+		const now = new Date();
+		const ticket = generation;
+		const branch = await store.branchData(ctx);
+		const disk = rules.daily && await store.readToday(ctx, now, true);
+		if (ticket !== generation || alerts !== rules) return;
+		const today = disk ? widgetSnapshot(branch, disk, now).today : undefined;
+		const notices = monitor(rules, branch, today, now);
+		if (notices.length) ctx.ui.notify('用量提醒 · ' + notices.join(' · ').replace(/[\x00-\x1f\x7f-\x9f]/g, ''), 'warning');
+		return refresh(ctx);
+	});
 	pi.on('message_end', (e, ctx) => {
 		if (e.message.role === 'assistant' || e.message.role === 'user' || e.message.role === 'toolResult' && e.message.toolName === 'task') return refresh(ctx);
 	});

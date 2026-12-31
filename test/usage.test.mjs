@@ -386,6 +386,79 @@ test('efficiency never infers context or costs and leaves undefined ratios unkno
 	assert.doesNotMatch(f.plain(), /NaN|Infinity/);
 });
 
+test('alerts are opt-in, deduplicated per event, coalesced and cooled even when the widget is hidden', async t => {
+	const f = fixture(t);
+	t.mock.timers.enable({ apis: ['Date'], now: +new Date(2026, 0, 31, 23, 50) });
+	f.branch.push(prompt('u'), usage('r', 'r', 4));
+	await f.event('turn_end');
+	assert.deepEqual(f.notifications, []);
+	for (const arg of ['requests 2', 'turn 5', 'daily 10', 'cooldown 60']) await f.run('alerts ' + arg);
+	await f.run('widget off');
+	f.load();
+	fs.writeFileSync(f.file + '.another.jsonl', lines(usage('disk', 'disk', 5)));
+	f.branch.push(usage('s', 's', 1));
+	f.notifications.length = 0;
+	await f.event('turn_end');
+	assert.match(f.notifications[0], /本轮 2 请求.*本轮费用 \$5.00.*今日费用 \$10.00/);
+	assert.equal(f.message(), undefined);
+	await f.event('turn_end');
+	f.branch.push(prompt('two'), usage('t', 't', 6));
+	await f.event('turn_end');
+	t.mock.timers.tick(61000);
+	await f.event('turn_end');
+	assert.equal(f.notifications.length, 1);
+	f.branch.push(prompt('three'), usage('v', 'v', 6));
+	await f.event('turn_end');
+	assert.equal(f.notifications.length, 2);
+	assert.doesNotMatch(f.notifications[1], /今日/);
+	t.mock.timers.tick(600000);
+	f.branch.push(prompt('next'), usage('w', 'w', 12));
+	await f.event('turn_end');
+	assert.match(f.notifications.at(-1), /今日费用 \$12.00/);
+	await f.run('alerts off');
+	f.notifications.length = 0;
+	f.branch.push(usage('z', 'z', 99));
+	await f.event('turn_end');
+	assert.deepEqual(f.notifications, []);
+});
+
+test('cache streaks do not cross providers or empty inputs; upstream changes require comparable observations', async t => {
+	const f = fixture(t);
+	await f.run('alerts cache 70 2'); await f.run('alerts upstream on');
+	f.notifications.length = 0;
+	const add = async (id, provider, model, input = 10, read = 0) => {
+		const r = usage(id, id, 1);
+		r.message.provider = provider;
+		Object.assign(r.message.usage, { input, cacheRead: read });
+		f.branch.push(r, upstream(id, model));
+		await f.event('turn_end');
+	};
+	await add('a', 'x', 'm1'); await add('b', 'y', 'm2'); await add('c', 'y', '', 0);
+	await add('d', 'y', 'm2');
+	assert.deepEqual(f.notifications, []);
+	await add('e', 'y', 'm3');
+	assert.match(f.notifications[0], /连续 2 次.*70%.*上游变化 m2 → m3/);
+	await f.event('turn_end'); await add('f', 'y', 'm3');
+	assert.equal(f.notifications.length, 1);
+});
+
+test('invalid alert settings and write failures leave saved rules intact', async t => {
+	const f = fixture(t);
+	await f.run('alerts daily 3');
+	for (const a of ['requests 0', 'daily -1', 'cache 101 2', 'cache 70 1', 'cooldown 0', 'turn 0', 'upstream maybe', 'off unintended']) {
+		await f.run('alerts ' + a);
+		assert.match(f.notifications.at(-1), /用法/);
+	}
+	const file = path.join(f.home, 'ccusage.json');
+	fs.writeFileSync(file, '{');
+	await f.run('alerts off');
+	assert.match(f.notifications.at(-1), /原设置未改变/);
+	assert.equal(fs.readFileSync(file, 'utf8'), '{');
+	await f.run('alerts');
+	assert.match(f.plain(), /今日费用 \$3.00/);
+	assert.equal(f.message().excludeFromContext, true);
+});
+
 test('help and long reports remain visible but excluded from subsequent model context', async t => {
 	const f = fixture(t);
 	for (const [command, label] of [['help', '用量总览'], ['daily 365', '近365天合计']]) {

@@ -115,6 +115,23 @@ omp plugin link <本地仓库路径>
 
 当前上下文使用 omp 的窗口估计，不累加历史输入。压缩前后显示日志中的上下文估计及相邻主请求的总输入、缓存命中率，缺失值显示 `—`，不推断变化原因。
 
+### 本地提醒（默认关闭）
+
+按需开启单项，例如：
+
+```text
+/ccusage alerts requests 15
+/ccusage alerts turn 2.50
+/ccusage alerts daily 10
+/ccusage alerts cache 60 3
+/ccusage alerts upstream on
+/ccusage alerts cooldown 300
+```
+
+依次为本轮请求数、本轮和今日 API 等效费用（美元）、同服务商同模型连续 3 次主请求命中率低于 60%、同服务商同请求模型的上游返回名变化、同类提醒冷却秒数（默认 300）。请求数和费用达到阈值即提示；零输入打断低命中序列。连续次数至少 2，冷却时间为正整数。
+
+在 omp 每次模型轮结束时检查，只发本地通知，不请求模型。相同用户轮次、自然日、低命中序列或上游变化在本次加载期间只提醒一次；冷却期间不补发。隐藏卡片不影响提醒。用 `/ccusage alerts daily off` 停用单项，`/ccusage alerts off` 关闭全部。设置保存在当前配置目录的 `ccusage.json`。
+
 ## 命令用法
 
 窄屏卡片优先保留费用，详细模式其次保留请求数；空间不足时按整列隐藏，极窄时去掉边框。长模型名放不下时仍优先提示上游不一致。
@@ -139,6 +156,7 @@ omp plugin link <本地仓库路径>
 | `/ccusage upstream [N]` | 上游模型捕获专页：一致率、映射分布、最近 N 条记录（默认 15，最大 200）；缩写 `/ccusage up` |
 | `/ccusage up [today|session] [mismatch|missing] [N]` | 限定今日或当前分支，筛选确认不一致或未返回。例如 `/ccusage up today mismatch 10` |
 | `/ccusage efficiency` | 当前分支效率、上下文估计和最近五个压缩节点 |
+| `/ccusage alerts` | 查看本地用量提醒设置，默认全部关闭 |
 | `/ccusage refresh` | 丢弃所有用量缓存，立即重读今日数据；其他历史范围下次查询时重建。不改变卡片设置或日志 |
 | `/ccusage widget above` | 在输入框上方显示常驻用量卡片（默认） |
 | `/ccusage widget below` | 把常驻用量卡片移到输入框下方 |
