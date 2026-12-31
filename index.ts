@@ -2191,7 +2191,7 @@ function drillDetails(item: DashboardItem, level: DrillLevel | undefined): strin
 		const row = item.record;
 		const metrics = 'pair' in item ? sumRows([row]) : item.totals;
 		const details = recordDetails(row);
-		if ('pair' in item) details.unshift(item.pair.requested || '未知', '返回模型  ' + (item.pair.reported || '未返回'));
+		if ('pair' in item) details.unshift('请求模型  ' + (item.pair.requested || '未知'), '返回模型  ' + (item.pair.reported || '未返回'));
 		return [...details, ...itemDetails({ label: '用量', totals: metrics }), ...cacheNotes([row], metrics)];
 	}
 	if ('pair' in item && item.capture) return ['未关联 · 范围内无对应请求', '捕获时间  ' + recordTime(item.capture.ts),

@@ -398,6 +398,20 @@ test('dashboard uses unmodified provider keys behind cleaned names and sanitizes
 	await p.mounted;
 });
 
+test('linked upstream details distinguish an unknown requested model from the recorded model', async t => {
+	const f = fixture(t);
+	const capture = upstream('r', 'remote-model');
+	delete capture.data.requested;
+	const row = usage('a', 'r', 2);
+	row.message.model = 'local-model';
+	f.branch.push(row, capture);
+	const p = await panel(f);
+	for (let i = 0; i < 6; i++) await p.key('\x1b[C');
+	await p.key('\r'); await p.key('\r');
+	assert.match(p.text(), /请求模型 +未知[\s\S]*返回模型 +remote-model[\s\S]*模型 +local-model/);
+	await p.key('\x1b'); await p.key('\x1b'); await p.key('\x1b'); await p.mounted;
+});
+
 test('provider models stay scoped; upstream records link only to in-range assistant calls', async t => {
 	const f = fixture(t);
 	const r = usage('a', 'linked', { total: 3, input: 1, cacheRead: 0.5 });
@@ -417,12 +431,12 @@ test('provider models stay scoped; upstream records link only to in-range assist
 	await p.key('\r');
 	assert.match(p.text(), /上游记录[\s\S]*≥\$3\.00 +2 捕获[\s\S]*关联请求 1 · 未关联 1/);
 	await p.key('\r');
-	assert.match(p.text(), /返回模型 +different[\s\S]*响应 ID +linked[\s\S]*等效费用 +\$3\.00/);
+	assert.match(p.text(), /请求模型 +model[\s\S]*返回模型 +different[\s\S]*响应 ID +linked[\s\S]*等效费用 +\$3\.00/);
 	await p.key('\x1b'); await p.key('\x1b[B'); await p.key('\r');
 	assert.match(p.text(), /未关联 · 范围内无对应请求[\s\S]*outside/);
 	assert.doesNotMatch(p.text(), /请求次数|\$6\.00/);
 	await p.key('\x1b'); await p.key('\x1b'); await p.key('\x1b[B'); await p.key('\r'); await p.key('\r');
-	assert.match(p.text(), /返回模型 +未返回[\s\S]*响应 ID +other/);
+	assert.match(p.text(), /请求模型 +model[\s\S]*返回模型 +未返回[\s\S]*响应 ID +other/);
 	await p.key('\x1b'); await p.key('\x1b'); await p.key('\x1b'); await p.mounted;
 });
 
