@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
@@ -1144,6 +1145,66 @@ test('repair preserves usable sections and damaged originals; restore refuses in
 	await f.run('config reset');
 	assert.match(f.notifications.at(-1), /文件发生变化/);
 	assert.equal(fs.readFileSync(file, 'utf8'), '{"placement":"belowEditor"}');
+});
+
+function interceptSettingsRename(t, intercept) {
+	const rename = fs.renameSync;
+	const stub = t.mock.method(fs, 'renameSync', (from, to) => {
+		if (intercept(from, to)) throw Object.assign(new Error('file in use'), { code: 'EPERM' });
+		return rename(from, to);
+	});
+	syncBuiltinESMExports();
+	t.after(() => { stub.mock.restore(); syncBuiltinESMExports(); });
+}
+
+test('failed live replacement preserves both files byte for byte and restore can be retried', async t => {
+	const f = fixture(t);
+	const file = path.join(f.home, 'ccusage.json');
+	const backup = file + '.bak';
+	const a = '{ "placement": "belowEditor", "mode": "detailed" }\n';
+	const b = '{ "placement": "aboveEditor", "alerts": {"daily":4} }\n';
+	fs.writeFileSync(file, a); fs.writeFileSync(backup, b);
+	f.load(); await f.event('session_start');
+	f.ctx.ui.confirm = async () => true;
+	let busy = true;
+	interceptSettingsRename(t, (_, to) => busy && to === file);
+	for (const cmd of ['config restore', 'config reset', 'widget off']) {
+		await f.run(cmd);
+		assert.match(f.notifications.at(-1), /原设置未改变/);
+		assert.equal(f.placement(), 'belowEditor');
+		assert.equal(fs.readFileSync(file, 'utf8'), a);
+		assert.equal(fs.readFileSync(backup, 'utf8'), b);
+		assert.deepEqual(fs.readdirSync(f.home).sort(), ['ccusage.json', 'ccusage.json.bak', 'sessions']);
+	}
+	busy = false;
+	await f.run('config restore');
+	assert.equal(f.placement(), 'aboveEditor');
+	assert.equal(JSON.parse(fs.readFileSync(file)).alerts.daily, 4);
+	assert.equal(fs.readFileSync(backup, 'utf8'), a);
+});
+
+test('failed backup rotation rolls back or retains the prior file if rollback is blocked', async t => {
+	const f = fixture(t);
+	const file = path.join(f.home, 'ccusage.json');
+	const backup = file + '.bak';
+	await f.run('widget below'); await f.run('alerts daily 4');
+	const before = fs.readFileSync(file, 'utf8');
+	const original = fs.readFileSync(backup, 'utf8');
+	let rejectRollback = false;
+	interceptSettingsRename(t, (from, to) => to === backup || rejectRollback && from.startsWith(backup + '.') && to === file);
+	await f.run('widget off');
+	assert.equal(f.placement(), 'belowEditor');
+	assert.equal(fs.readFileSync(file, 'utf8'), before);
+	assert.equal(fs.readFileSync(backup, 'utf8'), original);
+	assert.match(f.notifications.at(-1), /原设置未改变/);
+	rejectRollback = true;
+	await f.run('widget off');
+	assert.equal(f.placement(), undefined);
+	assert.equal(JSON.parse(fs.readFileSync(file)).placement, 'off');
+	assert.equal(fs.readFileSync(backup, 'utf8'), original);
+	const notice = f.notifications.find(s => s.includes('回滚均失败'));
+	assert.ok(notice);
+	assert.equal(fs.readFileSync(notice.split('原设置保留在：')[1], 'utf8'), before);
 });
 
 test('backup errors and non-interactive recovery never replace live or saved settings', async t => {

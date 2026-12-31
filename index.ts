@@ -2956,12 +2956,12 @@ function parseSettings(text?: string) {
 	return { invalid, raw, placement, mode, alerts: alerts ?? ({} as AlertRules), budgets: budgets ?? new Map<string, Budget>() };
 }
 
-function replaceSettings(file: string, text: string) {
+function stageSettings(file: string, text: string): string {
 	const temp = file + '.' + crypto.randomUUID() + '.tmp';
 	const fd = fs.openSync(temp, 'wx', 0o600);
 	try {
 		try { fs.writeFileSync(fd, text); } finally { fs.closeSync(fd); }
-		fs.renameSync(temp, file);
+		return temp;
 	} catch (error) {
 		fs.unlinkSync(temp);
 		throw error;
@@ -2991,12 +2991,35 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 	catch { saved = { ...parseSettings(), invalid: true }; }
 	let { placement, mode: widgetMode, alerts, budgets, invalid: preferenceWarning } = saved;
 
-	function persist(next: Record<string, unknown>, prior: string | undefined, damaged: boolean) {
+	function persist(ctx: ExtensionContext, next: Record<string, unknown>, prior: string | undefined, damaged: boolean) {
 		const text = JSON.stringify(next) + '\n';
-		if (damaged && prior !== undefined) {
-			fs.writeFileSync(preferences + '.damaged-' + crypto.randomUUID(), prior, { flag: 'wx', mode: 0o600 });
-		} else if (prior !== undefined) replaceSettings(backup, prior);
-		replaceSettings(preferences, text);
+		const pending = stageSettings(preferences, text);
+		let previous: string | undefined;
+		try {
+			if (damaged && prior !== undefined) {
+				fs.writeFileSync(preferences + '.damaged-' + crypto.randomUUID(), prior, { flag: 'wx', mode: 0o600 });
+			} else if (prior !== undefined) {
+				// During restore, .bak is the only copy of the requested settings.
+				// Stage the old preferences alongside it until the live rename succeeds.
+				previous = stageSettings(backup, prior);
+			}
+			fs.renameSync(pending, preferences);
+		} catch (error) {
+			fs.unlinkSync(pending);
+			if (previous) fs.unlinkSync(previous);
+			throw error;
+		}
+		if (!previous) return;
+		try { fs.renameSync(previous, backup); }
+		catch (error) {
+			try { fs.renameSync(previous, preferences); }
+			catch {
+				// The new file is live. Never delete the only copy of its predecessor.
+				ctx.ui.notify('新设置已生效，但备份更新和回滚均失败。原设置保留在：' + previous, 'warning');
+				return;
+			}
+			throw error;
+		}
 	}
 
 	type Settings = ReturnType<typeof parseSettings>;
@@ -3051,7 +3074,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			if (typeof patch === 'string') return patch;
 			const raw: Record<string, unknown> = { ...current.raw, ...patch };
 			if (patch.budgets) raw.budgets = Object.fromEntries(patch.budgets);
-			persist(raw, text, false);
+			persist(ctx, raw, text, false);
 			next = { ...current, ...patch, raw };
 			refreshWidget = 'placement' in patch || 'mode' in patch;
 		});
@@ -3085,7 +3108,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			if (readSettingsText(preferences) !== prior || action === 'restore' && readSettingsText(backup) !== source) {
 				return '确认期间文件发生变化，未覆盖，请重试';
 			}
-			persist({ ...next.raw, placement: next.placement, mode: next.mode, alerts: next.alerts, budgets: Object.fromEntries(next.budgets) }, prior, current.invalid);
+			persist(ctx, { ...next.raw, placement: next.placement, mode: next.mode, alerts: next.alerts, budgets: Object.fromEntries(next.budgets) }, prior, current.invalid);
 		})) return;
 		await applyPreferences(ctx, next, true);
 		ctx.ui.notify('用量偏好已更新');
