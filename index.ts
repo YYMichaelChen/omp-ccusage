@@ -1409,10 +1409,9 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		const t = sumRows(mergeData(branch, todayCache.data, midnight, startOfLocalDay(now, 1)).rows);
 		const up = branch.latest;
 		const snap = { turn: branch.turn, s, t, ...(up ? { up } : {}) };
-		const factory = (_ui: unknown, theme: unknown) => ({
-			render: (width: number) => buildWidgetCard(snap, width, theme as ThemeLike),
-		});
-		ctx.ui.setWidget(WIDGET_KEY, factory as never, { placement });
+		ctx.ui.setWidget(WIDGET_KEY, (_ui, theme) => ({
+			render: (width: number) => buildWidgetCard(snap, width, theme),
+		}), { placement });
 	}
 
 	async function buildReport(ctx: ExtensionContext, mode: string, arg?: string, options: string[] = []): Promise<ReportModel> {

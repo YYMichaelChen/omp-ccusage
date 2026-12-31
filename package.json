@@ -1,7 +1,15 @@
 {
 	"name": "omp-ccusage",
 	"version": "0.1.1-dev.19",
-	"scripts": { "test": "node --test test/*.test.mjs" },
+	"scripts": {
+		"test": "node --test test/*.test.mjs",
+		"typecheck": "tsc --noEmit --strict --skipLibCheck --target es2022 --module esnext --moduleResolution bundler --types node index.ts"
+	},
+	"devDependencies": {
+		"@oh-my-pi/pi-coding-agent": "19.9.1",
+		"@types/node": "24.19.5",
+		"typescript": "5.9.3"
+	},
 	"description": "ccusage-style Token / cache / cost / upstream-model usage panel and framed reports for omp",
 	"license": "MIT",
 	"type": "module",
