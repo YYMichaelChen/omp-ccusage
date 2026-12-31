@@ -644,6 +644,45 @@ test('explicit resume retains default and designated stores without scanning the
 	assert.equal((await f.run('session')).summary[0].totals.cost, 5);
 });
 
+test('same response ID across providers has separate charges, scoped captures and ambiguous orphans', async t => {
+	const f = fixture(t);
+	const a = usage('a', 'shared', 2), b = usage('b', 'shared', 5);
+	a.message.provider = 'cloud'; b.message.provider = 'local';
+	const obs = (provider, reported) => {
+		const o = upstream('shared', reported);
+		o.data.provider = provider;
+		return o;
+	};
+	const cloud = obs('cloud', 'a-model'), local = obs('local', 'b-model');
+	f.branch.push(b, local);
+	fs.writeFileSync(f.file, lines(a, cloud, b, local, cloud, upstream('shared', 'ambiguous')));
+	assert.deepEqual((await f.run('provider')).sections[0].rows.map(r => [r.label, r.totals.cost]), [['local', 5], ['cloud', 2]]);
+	const report = await f.run('up');
+	assert.deepEqual(report.recent.map(r => [r.reported, r.cost]).sort(), [['a-model', 2], ['ambiguous', undefined], ['b-model', 5]]);
+	assert.deepEqual([report.upSummary.requests, report.upSummary.covered, report.upSummary.count], [2, 2, 3]);
+	assert.deepEqual((await f.run()).upstream, report.upSummary);
+	await f.event('session_start');
+	assert.match(f.widget(), /今日.*\$7\.00/);
+	const p = await panel(f);
+	for (let i = 0; i < 6; i++) await p.key('\x1b[C');
+	await p.key('\r');
+	assert.match(p.text(), /b-model[\s\S]*关联请求 1 · 未关联 0[\s\S]*\$5\.00/);
+	await p.key('\x1b'); await p.key('\x1b'); await p.mounted;
+});
+
+test('legacy captures use their own transcript and never link an auxiliary or unrelated request', async t => {
+	const f = fixture(t);
+	const a = usage('a', 'r', 2), b = usage('b', 'r', 3);
+	a.message.provider = 'alpha'; b.message.provider = 'beta';
+	fs.writeFileSync(f.file, lines(a, upstream('r', 'one')));
+	fs.writeFileSync(f.file + '.other.jsonl', lines(b, upstream('r', 'two')));
+	fs.writeFileSync(f.file + '.orphan.jsonl', lines(upstream('r', 'orphan'), upstream('aux', 'side'),
+		{ type: 'model_usage', timestamp: Date.now(), responseId: 'aux', usage: { input: 1, output: 2, cost: 4 } }));
+	const r = await f.run('up');
+	assert.deepEqual(Object.fromEntries(r.recent.map(o => [o.reported, o.cost])), { one: 2, two: 3, orphan: undefined, side: undefined });
+	assert.equal(r.upSummary.covered, 2);
+});
+
 test('disk, pending branch and repeated captures count once across every view', async t => {
 	const f = fixture(t);
 	const first = usage('a', 'resp', 2);

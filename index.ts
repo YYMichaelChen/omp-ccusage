@@ -50,6 +50,7 @@ interface UsageFields {
 }
 
 interface UsageRow {
+	transcript?: string;
 	turnId?: string;
 	child?: boolean;
 	prices?: { input?: number; read?: number; write?: number };
@@ -66,6 +67,9 @@ interface UsageRow {
 }
 
 interface ObsRow {
+	provider?: string;
+	transcript?: string;
+	entryId?: string;
 	origin?: Origin;
 	ts: number;
 	responseId: string;
@@ -215,6 +219,7 @@ function toObsRow(ts: number, data: unknown): ObsRow | undefined {
 	return {
 		ts,
 		responseId: data.responseId,
+		provider: pick('provider')?.trim().replace(/[\x00-\x1f\x7f]/g, '') || undefined,
 		...(requested ? { requested } : {}),
 		...(reported ? { reported } : {}),
 		...(source ? { source } : {}),
@@ -314,9 +319,10 @@ function collectEntry(data: SessionData, o: unknown, file: string, turn?: TurnRe
 	}
 	const timestamp = 'timestamp' in o ? o.timestamp : undefined;
 	const entryTs = typeof timestamp === 'string' ? Date.parse(timestamp) : typeof timestamp === 'number' ? timestamp : NaN;
+	const entryId = 'id' in o && typeof o.id === 'string' && o.id ? file + '\0' + o.id : undefined;
 	if (o.type === 'custom' && 'customType' in o && o.customType === 'upstream-model' && 'data' in o) {
 		const obs = toObsRow(entryTs, o.data);
-		if (obs) { obs.origin = data.origin; data.obs.push(obs); }
+		if (obs) { obs.origin = data.origin; obs.transcript = file; obs.entryId = entryId; data.obs.push(obs); }
 		return;
 	}
 	const m = o.type === 'model_usage' ? o : o.type === 'message' && 'message' in o ? o.message : undefined;
@@ -324,7 +330,6 @@ function collectEntry(data: SessionData, o: unknown, file: string, turn?: TurnRe
 	const role = 'role' in m ? m.role : undefined;
 	const ts = 'timestamp' in m && typeof m.timestamp === 'number' ? m.timestamp : entryTs;
 	if (!Number.isFinite(ts)) return;
-	const entryId = 'id' in o && typeof o.id === 'string' && o.id ? file + '\0' + o.id : undefined;
 	if (role === 'toolResult' && 'toolName' in m && m.toolName === 'task' && 'details' in m) {
 		const details = m.details as { usage?: UsageFields; results?: { id?: string; requests?: number }[]; progress?: { id?: string }[]; async?: { jobId?: string; jobIds?: string[] } } | null;
 		if (!details) return;
@@ -363,6 +368,7 @@ function collectEntry(data: SessionData, o: unknown, file: string, turn?: TurnRe
 	if (o.type === 'model_usage') row.auxiliary = true;
 	if ('provider' in m && typeof m.provider === 'string') row.provider = m.provider.trim().replace(/[\x00-\x1f\x7f]/g, '');
 	row.origin = data.origin;
+	row.transcript = file;
 	row.entryId = entryId;
 	if (turn) Object.assign(row, turn);
 	if (data.origin?.file !== file) row.child = true;
@@ -391,7 +397,7 @@ function parseSessionLine(data: SessionData, line: string, file: string, index?:
 
 // A fork can copy a response-less entry (or reset its cost). Only defer to an
 // actual ancestor row; isolated branches and missing parent files retain their usage.
-function inheritedRow(row: UsageRow, disk: SessionData): boolean {
+function inheritedRow(row: UsageRow | ObsRow, disk: SessionData): boolean {
 	const lineage = disk.lineage;
 	if (!row.origin || !row.entryId || !lineage) return false;
 	const { sessions } = lineage;
@@ -399,7 +405,9 @@ function inheritedRow(row: UsageRow, disk: SessionData): boolean {
 	if (!origin.parent && !origin.branchOf) return false;
 	if (!lineage.entries) {
 		lineage.entries = new Map();
-		for (const r of disk.rows) if (r.entryId) lineage.entries.set(r.entryId, r.ts);
+		for (const records of [disk.rows, disk.obs]) {
+			for (const r of records) if (r.entryId) lineage.entries.set(r.entryId, r.ts);
+		}
 	}
 	// Preserve the child transcript suffix, not just its local entry ID.
 	const suffix = row.entryId.slice(origin.file.length - '.jsonl'.length);
@@ -416,6 +424,36 @@ function inheritedRow(row: UsageRow, disk: SessionData): boolean {
 	return copied;
 }
 
+function responseKey(row: UsageRow): string | undefined {
+	if (!row.responseId || row.auxiliary) return undefined;
+	if (row.provider) return JSON.stringify([row.provider, row.responseId]);
+	// Older logs may lack a provider. Only coalesce a matching copy of the entry.
+	return row.entryId ? JSON.stringify([row.responseId, row.ts, row.entryId.slice(row.entryId.lastIndexOf('\0') + 1)]) : undefined;
+}
+
+type LinkedCapture = ObsRow & { record?: UsageRow };
+
+// Resolve after merging the entire range: a later row can make an ID ambiguous.
+function linkCaptures(rows: UsageRow[], obs: ObsRow[]): LinkedCapture[] {
+	if (!obs.length) return [];
+	const candidates = new Map<string, UsageRow | null>();
+	function index(key: string, row: UsageRow) {
+		candidates.set(key, candidates.has(key) ? null : row);
+	}
+	for (const row of rows) {
+		if (row.auxiliary || !row.responseId) continue;
+		index(JSON.stringify([row.transcript, undefined, row.responseId]), row);
+		if (row.provider) index(JSON.stringify([row.transcript, row.provider, row.responseId]), row);
+	}
+	const linked = new Map<UsageRow | ObsRow, LinkedCapture>();
+	for (const capture of obs) {
+		const record = candidates.get(JSON.stringify([capture.transcript, capture.provider, capture.responseId]));
+		if (!record) linked.set(capture, capture);
+		else if (!linked.has(record)) linked.set(record, { ...capture, record });
+	}
+	return [...linked.values()];
+}
+
 // Branch entries come first: a write to disk may still be pending.
 function mergeData(branch: SessionData, disk: SessionData, since: number, until = Infinity): SessionData {
 	const responses = new Set<string>();
@@ -424,14 +462,20 @@ function mergeData(branch: SessionData, disk: SessionData, since: number, until 
 	const observations = new Map<string, ObsRow>();
 	for (const source of [branch, disk]) {
 		for (const r of source.rows) {
-			if (r.ts < since || r.ts >= until || (r.responseId && responses.has(r.responseId)) || (r.entryId && entries.has(r.entryId))) continue;
+			if (r.ts < since || r.ts >= until || (r.entryId && entries.has(r.entryId))) continue;
 			if (disk.lineage && inheritedRow(r, disk)) continue;
-			if (r.responseId) responses.add(r.responseId);
+			const key = responseKey(r);
+			if (key) {
+				if (responses.has(key)) continue;
+				responses.add(key);
+			}
 			if (r.entryId) entries.add(r.entryId);
 			rows.push(r);
 		}
 		for (const o of source.obs) {
-			if (o.ts >= since && o.ts < until && !observations.has(o.responseId)) observations.set(o.responseId, o);
+			if (o.ts < since || o.ts >= until || inheritedRow(o, disk)) continue;
+			const key = JSON.stringify([o.transcript, o.provider, o.responseId]);
+			if (!observations.has(key)) observations.set(key, o);
 		}
 	}
 	return { rows, obs: [...observations.values()], incomplete: branch.incomplete || disk.incomplete,
@@ -450,15 +494,10 @@ function upstreamKey(o: ObsRow | UpstreamPair): string {
 	return `${o.requested ?? ''}\u0000${o.reported ?? ''}\u0000${o.reported ? '' : (o.source ?? '')}`;
 }
 
-function buildUpstreamSummary(obs: ObsRow[], rows: UsageRow[]): UpstreamSummary {
-	const usageByResp = new Map<string, UsageRow['usage']>();
+function buildUpstreamSummary(obs: LinkedCapture[], rows: UsageRow[]): UpstreamSummary {
 	let requests = 0;
 	let covered = 0;
-	for (const r of rows) {
-		if (r.auxiliary) continue;
-		requests++;
-		if (r.responseId) usageByResp.set(r.responseId, r.usage);
-	}
+	for (const r of rows) if (!r.auxiliary) requests++;
 
 	const pairMap = new Map<string, UpstreamPair>();
 	let matched = 0;
@@ -466,7 +505,7 @@ function buildUpstreamSummary(obs: ObsRow[], rows: UsageRow[]): UpstreamSummary 
 	let missing = 0;
 	let unidentified = 0;
 	for (const o of obs) {
-		if (usageByResp.has(o.responseId)) covered++;
+		if (o.record) covered++;
 		if (!o.reported) missing++;
 		else if (!o.requested) unidentified++;
 		else if (o.reported === o.requested) matched++;
@@ -475,7 +514,7 @@ function buildUpstreamSummary(obs: ObsRow[], rows: UsageRow[]): UpstreamSummary 
 		const key = upstreamKey(o);
 		const p: UpstreamPair = pairMap.get(key) ?? { requested: o.requested, reported: o.reported, source: o.source, count: 0, cost: 0 };
 		p.count += 1;
-		const cost = usageByResp.get(o.responseId)?.cost;
+		const cost = o.record?.usage.cost;
 		if (cost === undefined) p.unknownCosts = (p.unknownCosts ?? 0) + 1;
 		else p.cost += cost;
 		pairMap.set(key, p);
@@ -490,17 +529,17 @@ function buildUpstreamSummary(obs: ObsRow[], rows: UsageRow[]): UpstreamSummary 
 }
 
 function upstreamReport(data: SessionData, scope: string, filter: string | undefined, limit: number): ReportModel {
-	const { rows, obs } = data;
+	const { rows } = data;
+	const obs = linkCaptures(rows, data.obs);
 	const upSummary = buildUpstreamSummary(obs, rows);
 	const different = (o: ObsRow | UpstreamPair) => !!o.requested && !!o.reported && o.requested !== o.reported;
 	const match = filter === 'mismatch' ? different : filter === 'missing' ? (o: ObsRow | UpstreamPair) => !o.reported : undefined;
 	const selected = match ? obs.filter(match) : obs;
 	const filtered = match ? upSummary.pairs.filter(match) : undefined;
-	const byResponse = new Map<string, UsageRow>();
-	for (const r of rows) if (r.responseId) byResponse.set(r.responseId, r);
+
 	selected.sort((a, b) => b.ts - a.ts);
 	const recent = selected.slice(0, limit).map(o => {
-		const row = byResponse.get(o.responseId);
+		const row = o.record;
 		const origin = row?.origin ?? o.origin;
 		return { ts: o.ts, requested: o.requested, reported: o.reported, source: o.source,
 			project: origin ? projectLabel(origin.project) : '未知', cost: row?.usage.cost };
@@ -1137,7 +1176,7 @@ function renderCard(model: ReportModel, width: number, theme: ThemeLike): string
 
 	pushBlank();
 	const footnote = model.kind === 'upstream'
-		? '覆盖率=关联/请求 · 有效返回率=已返回/捕获 · 一致率=一致/可比较 · 费用按 responseId 关联'
+		? '覆盖率=关联/请求 · 有效返回率=已返回/捕获 · 一致率=一致/可比较 · 费用按来源和响应 ID 关联'
 		: '输入=非缓存输入 · 命中率=cacheRead/总输入 · API 等效估算';
 	for (const wrapped of wrapPlain(footnote, innerW)) {
 		pushBody(theme.fg('dim', wrapped));
@@ -1833,7 +1872,7 @@ function overviewReport(mode: 'overview' | 'model', now: Date, { rows, obs }: Se
 		return { kind: 'model', subtitle: '模型分析', summary, models: sortedModels, totalModelCost };
 	}
 	const dayRows = dailyTotals(rows, now, 14);
-	const upstream = buildUpstreamSummary(obs, rows);
+	const upstream = buildUpstreamSummary(linkCaptures(rows, obs), rows);
 	return { kind: 'overview', subtitle: '总览 · 近 30 天', summary, days: dayRows, models: sortedModels.slice(0, 10), totalModelCost, ...(upstream.count > 0 ? { upstream } : {}) };
 }
 
@@ -2061,14 +2100,13 @@ function requestItems(rows: UsageRow[]): DashboardMetric[] {
 }
 
 function captureLevel(data: DashboardData, parent: DashboardItem & { pair: UpstreamPair }): DrillLevel {
-	const byResponse = new Map<string, UsageRow>();
-	for (const r of data.rows) if (r.responseId && !r.auxiliary) byResponse.set(r.responseId, r);
+
 	const rows: UsageRow[] = [];
 	const items: DashboardItem[] = [];
 	const key = upstreamKey(parent.pair);
 	for (const capture of data.obs) {
 		if (upstreamKey(capture) !== key) continue;
-		const record = byResponse.get(capture.responseId);
+		const record = capture.record;
 		if (record) rows.push(record);
 		const label = (record ? '已关联' : '未关联') + ' · ' + recordTime(capture.ts) + ' · ' + capture.responseId;
 		items.push({ label, capture, record, pair: { ...capture, count: 1, cost: record?.usage.cost ?? 0,
@@ -2129,7 +2167,7 @@ function drillDetails(item: DashboardItem, level: DrillLevel | undefined): strin
 	return lines;
 }
 interface DashboardData {
-	obs: ObsRow[];
+	obs: LinkedCapture[];
 	missingChildren: boolean;
 	range: TimeRange;
 	totals: Totals;
@@ -2164,7 +2202,8 @@ function dashboardRange(period: Exclude<DashboardPeriod, '自定义'>, now: Date
 async function rangeSnapshot(store: ReturnType<typeof createUsageStore>, ctx: SessionContext, range: TimeRange): Promise<DashboardData> {
 	const branch = await store.branchData(ctx, true);
 	const disk = await store.readData(ctx, range.since);
-	const { rows, obs, incomplete, missingChildren } = mergeData(branch, disk, range.since, range.until);
+	const { rows, obs: captures, incomplete, missingChildren } = mergeData(branch, disk, range.since, range.until);
+	const obs = linkCaptures(rows, captures);
 	const start = new Date(range.since);
 	const end = new Date(range.until - 1);
 	// Count calendar dates, not 24-hour blocks, across DST transitions.
@@ -2834,20 +2873,21 @@ function createAlertMonitor() {
 					const input = totalInput(r.usage);
 					if (!input || r.usage.cacheRead * 100 >= rules.cache.percent * input) break;
 					count++;
-					start = r.responseId || r.entryId || '';
+					start = responseKey(r) || r.entryId || '';
 				}
 				if (start && count >= rules.cache.consecutive) emit('cache', session + '\0' + start, '连续 ' + count + ' 次缓存命中率低于 ' + rules.cache.percent + '%');
 			}
 			if (rules.upstream && current.responseId) {
-				const capture = branch.obs.find(o => o.responseId === current?.responseId);
+				const seen = new Map<UsageRow, ObsRow>();
+				for (const o of linkCaptures(branch.rows, branch.obs)) if (o.record) seen.set(o.record, o);
+				const capture = seen.get(current);
 				if (capture?.requested && capture.reported) {
-					const seen = new Map(branch.obs.map(o => [o.responseId, o]));
 					for (let i = branch.rows.length - 1; i >= 0; i--) {
 						const r = branch.rows[i];
 						if (r === current || r.auxiliary || r.child || !r.responseId || r.provider !== current.provider) continue;
-						const prev = seen.get(r.responseId);
+						const prev = seen.get(r);
 						if (!prev?.reported || prev.requested !== capture.requested) continue;
-						if (prev.reported !== capture.reported) emit('upstream', current.responseId, '上游变化 ' + prev.reported + ' → ' + capture.reported);
+						if (prev.reported !== capture.reported) emit('upstream', session + '\0' + (responseKey(current) ?? current.responseId), '上游变化 ' + prev.reported + ' → ' + capture.reported);
 						break;
 					}
 				}
