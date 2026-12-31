@@ -25,6 +25,7 @@ const commands = [
 	['alerts', '设置本地用量提醒 · 默认关闭'],
 	['budget', '本月分服务商预算与订阅支出'],
 	['export', '确认后导出本地 CSV 或 JSON'],
+	['config', '查看、修改和恢复用量偏好'],
 	['refresh', '丢弃用量缓存并重新统计'],
 	['help', '查看使用帮助'],
 ] as const;
@@ -2828,15 +2829,61 @@ function createAlertMonitor() {
 	};
 }
 
-function readPreferences(file: string): Record<string, unknown> {
-	try {
-		const value: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
-		if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid ccusage settings');
-		return value as Record<string, unknown>;
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+const configOptions = [
+	['widget', '卡片位置或模式'], ['alerts', '本地提醒'], ['budget', '服务商预算'],
+	['restore', '恢复备份'], ['repair', '修复损坏的设置'], ['reset', '恢复全部默认值'],
+];
+
+function readSettingsText(file: string): string | undefined {
+	try { return fs.readFileSync(file, 'utf8'); }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
 		throw error;
 	}
+}
+
+function parseSettings(text?: string) {
+	let raw: Record<string, unknown> = {};
+	let invalid = false;
+	if (text !== undefined) {
+		try {
+			const value: unknown = JSON.parse(text);
+			if (value && typeof value === 'object' && !Array.isArray(value)) raw = value as Record<string, unknown>;
+			else invalid = true;
+		} catch { invalid = true; }
+	}
+	let placement: Placement = 'aboveEditor';
+	let mode: WidgetMode = 'standard';
+	if (raw.placement === 'aboveEditor' || raw.placement === 'belowEditor' || raw.placement === 'off') placement = raw.placement;
+	else if (raw.placement !== undefined) invalid = true;
+	if (raw.mode === 'compact' || raw.mode === 'standard' || raw.mode === 'detailed') mode = raw.mode;
+	else if (raw.mode !== undefined) invalid = true;
+	const alerts = validAlerts(raw.alerts) ? raw.alerts : undefined;
+	const budgets = raw.budgets === undefined ? new Map<string, Budget>() : parseBudgets(raw.budgets);
+	if ((raw.alerts !== undefined && !alerts) || !budgets) invalid = true;
+	return { invalid, raw, placement, mode, alerts: alerts ?? ({} as AlertRules), budgets: budgets ?? new Map<string, Budget>() };
+}
+
+function replaceSettings(file: string, text: string) {
+	const temp = file + '.' + crypto.randomUUID() + '.tmp';
+	const fd = fs.openSync(temp, 'wx', 0o600);
+	try {
+		try { fs.writeFileSync(fd, text); } finally { fs.closeSync(fd); }
+		fs.renameSync(temp, file);
+	} catch (error) {
+		fs.unlinkSync(temp);
+		throw error;
+	}
+}
+
+function configSummary(placement: Placement, mode: WidgetMode, alerts: AlertRules, budgets: Budgets) {
+	const where = placement === 'off' ? '隐藏' : placement === 'aboveEditor' ? '输入框上方' : '输入框下方';
+	const lines = ['用量偏好 · /ccusage config', '卡片：' + where + ' · ' + mode, alertStatus(alerts), '月度预算与订阅（美元）'];
+	if (!budgets.size) lines.push('未配置服务商');
+	for (const [name, item] of budgets) lines.push(name + ' · 预算 ' + (item.limit ?? '—') + ' · 订阅 ' + (item.subscription ?? '—'));
+	lines.push('修改：config widget <选项> · config alerts <规则> · config budget set <服务商> <预算> <订阅>',
+		'恢复：config restore 还原备份 · config repair 修复损坏项 · config reset 重置全部');
+	return lines.join('\n');
 }
 
 
@@ -2846,37 +2893,62 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		? path.join(os.homedir(), '.omp', 'profiles', profile, 'agent')
 		: process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.omp', 'agent');
 	const preferences = path.join(agentDir, 'ccusage.json');
-	let placement: Placement = 'aboveEditor';
-	let widgetMode: WidgetMode = 'standard';
-	let preferenceWarning = false;
-	let alerts: AlertRules = {};
-	let budgets: Budgets = new Map();
-	try {
-		const saved = readPreferences(preferences);
-		if (saved.placement === 'aboveEditor' || saved.placement === 'belowEditor' || saved.placement === 'off') placement = saved.placement;
-		else if (saved.placement !== undefined) preferenceWarning = true;
-		if (saved.mode === 'compact' || saved.mode === 'standard' || saved.mode === 'detailed') widgetMode = saved.mode;
-		if (validAlerts(saved.alerts)) alerts = saved.alerts;
-		else if (saved.alerts !== undefined) preferenceWarning = true;
-		if (saved.budgets !== undefined) {
-			const parsed = parseBudgets(saved.budgets);
-			if (parsed) budgets = parsed;
-			else preferenceWarning = true;
-		}
-	} catch { preferenceWarning = true; }
+	const backup = preferences + '.bak';
+	let saved;
+	try { saved = parseSettings(readSettingsText(preferences)); }
+	catch { saved = { ...parseSettings(), invalid: true }; }
+	let { placement, mode: widgetMode, alerts, budgets, invalid: preferenceWarning } = saved;
+
+	function persist(next: Record<string, unknown>, prior: string | undefined, damaged: boolean) {
+		const text = JSON.stringify(next) + '\n';
+		fs.mkdirSync(agentDir, { recursive: true });
+		if (damaged && prior !== undefined) {
+			fs.writeFileSync(preferences + '.damaged-' + crypto.randomUUID(), prior, { flag: 'wx', mode: 0o600 });
+		} else if (prior !== undefined) replaceSettings(backup, prior);
+		replaceSettings(preferences, text);
+		preferenceWarning = false;
+	}
 
 	function savePreferences(patch: Record<string, unknown>): boolean {
-		const temp = `${preferences}.${process.pid}.tmp`;
 		try {
-			const updated = { ...readPreferences(preferences), ...patch };
-			fs.mkdirSync(agentDir, { recursive: true });
-			fs.writeFileSync(temp, JSON.stringify(updated) + '\n', { mode: 0o600 });
-			fs.renameSync(temp, preferences);
+			const text = readSettingsText(preferences);
+			const current = parseSettings(text);
+			if (current.invalid) return false;
+			persist({ ...current.raw, ...patch }, text, false);
 			return true;
-		} catch {
-			try { fs.unlinkSync(temp); } catch { /* No writable temporary file. */ }
-			return false;
-		}
+		} catch { return false; }
+	}
+
+	async function updatePlacement(ctx: ExtensionContext) {
+		if (placement === 'off') {
+			generation++;
+			if (ctx.hasUI) ctx.ui.setWidget(WIDGET_KEY, undefined);
+		} else await renderWidget(ctx, true);
+	}
+
+	async function recoverPreferences(ctx: ExtensionContext, action: 'restore' | 'reset' | 'repair') {
+		if (!ctx.hasUI || !ctx.ui.confirm) return ctx.ui.notify('恢复设置需要交互确认，原设置未改变', 'warning');
+		let prior, source;
+		try {
+			prior = readSettingsText(preferences);
+			if (action === 'restore') source = readSettingsText(backup);
+		} catch { return ctx.ui.notify('无法读取设置文件，原设置未改变', 'warning'); }
+		const current = parseSettings(prior);
+		if (action === 'repair' && !current.invalid) return ctx.ui.notify('当前配置无需修复');
+		const next = action === 'repair' ? current : parseSettings(source);
+		if (action === 'restore' && (source === undefined || next.invalid)) return ctx.ui.notify('没有可用的配置备份，原设置未改变', 'warning');
+		const title = action === 'restore' ? '还原上一份有效配置' : action === 'repair' ? '保留可用项，损坏项恢复默认值' : '恢复默认卡片并清空全部提醒与预算';
+		const message = preferences + (current.invalid ? '\n原损坏文件将另存到同目录。' : '');
+		if (!await ctx.ui.confirm(title, message, { initialIndex: 1 })) return;
+		try {
+			if (readSettingsText(preferences) !== prior || action === 'restore' && readSettingsText(backup) !== source) {
+				return ctx.ui.notify('确认期间文件发生变化，未覆盖，请重试', 'warning');
+			}
+			persist({ ...next.raw, placement: next.placement, mode: next.mode, alerts: next.alerts, budgets: Object.fromEntries(next.budgets) }, prior, current.invalid);
+		} catch { return ctx.ui.notify('保存失败，原设置未改变', 'warning'); }
+		({ placement, mode: widgetMode, alerts, budgets } = next);
+		await updatePlacement(ctx);
+		ctx.ui.notify('用量偏好已更新');
 	}
 	let generation = 0;
 	const store = createUsageStore(agentDir);
@@ -2938,6 +3010,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			let options: readonly (readonly string[])[];
 			if (arg === undefined) options = commands;
 			else if (sub === 'widget') options = widgetOptions;
+			else if (sub === 'config') options = configOptions;
 			else if (sub === 'export') options = exportOptions;
 			else if (sub === 'budget') options = budgetOptions;
 			else if (sub === 'alerts') options = alertOptions;
@@ -2958,13 +3031,23 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			return items.length ? items : null;
 		},
 		async handler(args, ctx) {
-			const parts = args.trim().toLowerCase().split(/\s+/);
-			const name = aliases.get(parts[0]) ?? parts[0];
-			const sub = commands.find(([command]) => command === name)?.[0] ?? '';
+			const tokens = args.trim().split(/\s+/);
+			const first = tokens[0].toLowerCase();
+			const name = aliases.get(first) ?? first;
+			let sub: typeof commands[number][0] | '' = commands.find(([command]) => command === name)?.[0] ?? '';
 			if (name && !sub) {
 				ctx.ui.notify('未知用量命令，请查看 /ccusage help', 'warning');
 				return;
 			}
+			if (sub === 'config') {
+				if (tokens.length === 1) return displayReport(configSummary(placement, widgetMode, alerts, budgets));
+				const action = tokens[1].toLowerCase();
+				if (tokens.length === 2 && (action === 'restore' || action === 'reset' || action === 'repair')) return recoverPreferences(ctx, action);
+				if (action !== 'widget' && action !== 'budget' && action !== 'alerts') return ctx.ui.notify('用法：/ccusage config [widget|alerts|budget|restore|repair|reset]', 'warning');
+				sub = action;
+				tokens.shift();
+			}
+			const parts = tokens.map(word => word.toLowerCase());
 			if (sub === 'month' && parts[1] && (!/^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(parts[1]) || parts[1] > monthKey(new Date()))) {
 				ctx.ui.notify('用法：/ccusage month [YYYY-MM]，不能晚于本月', 'warning');
 				return;
@@ -2985,7 +3068,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 					return displayReport(renderPlainFallback(report), report);
 				}
 				// Preserve provider case, just like the log grouping key.
-				const next = updateBudgets(budgets, args.trim().split(/\s+/).slice(1));
+				const next = updateBudgets(budgets, tokens.slice(1));
 				if (!next) return ctx.ui.notify('用法：/ccusage budget set 服务商 月预算 月订阅支出（- 表示未设置） | remove 已配置的服务商', 'warning');
 				if (!savePreferences({ budgets: Object.fromEntries(next) })) return ctx.ui.notify('无法保存预算，原设置未改变', 'warning');
 				budgets = next;
@@ -3035,6 +3118,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 					'/ccusage  用量总览 · 近 30 天',
 					...commands.map(([name, description]) => '  ' + name + (dayCommands.has(name) || name === 'upstream' || name === 'monthly' ? ' [N]' : name === 'month' ? ' [YYYY-MM]' : '') + '  ' + description),
 					'  up [today|session] [mismatch|missing] [N] · 不一致 / 未返回',
+					'  config [widget|alerts|budget|restore|repair|reset] · 统一偏好管理',
 					'  export csv|json [1–365 或 YYYY-MM] · 默认近 30 天',
 					'  budget set 服务商 月预算 月订阅支出 | remove 服务商（美元，- 表示未设置）',
 					'  alerts requests N | turn USD | daily USD | cache 百分数 连续次数 | upstream on | cooldown 秒 | off',
@@ -3046,26 +3130,21 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				return;
 			}
 			if (sub === 'widget') {
-				const p = parts[1]?.toLowerCase();
-				if (p === 'above' || p === 'aboveeditor') placement = 'aboveEditor';
-				else if (p === 'below' || p === 'beloweditor') placement = 'belowEditor';
-				else if (p === 'off') placement = 'off';
-				else if (p === 'compact' || p === 'standard' || p === 'detailed') widgetMode = p;
-				else {
-					ctx.ui.notify('用法：/ccusage widget above | below | off | compact | standard | detailed', 'warning');
-					return;
+				const p = parts[1];
+				let nextPlacement = placement, nextMode = widgetMode;
+				if (p === 'above' || p === 'aboveeditor') nextPlacement = 'aboveEditor';
+				else if (p === 'below' || p === 'beloweditor') nextPlacement = 'belowEditor';
+				else if (p === 'off') nextPlacement = 'off';
+				else if (p === 'compact' || p === 'standard' || p === 'detailed') nextMode = p;
+				else return ctx.ui.notify('用法：/ccusage widget above | below | off | compact | standard | detailed', 'warning');
+				if (!savePreferences({ placement: nextPlacement, mode: nextMode })) {
+					return ctx.ui.notify('无法保存卡片设置，原设置未改变。配置损坏时可用 /ccusage config repair', 'warning');
 				}
-				if (!savePreferences({ placement, mode: widgetMode })) {
-					ctx.ui.notify('用量卡片设置仅本次生效，无法保存到 ' + preferences, 'warning');
-				}
-				if (placement === 'off') {
-					generation++;
-					if (ctx.hasUI) ctx.ui.setWidget(WIDGET_KEY, undefined);
-					ctx.ui.notify(`用量卡片：${widgetMode} · 已隐藏，使用 widget above 或 below 显示`);
-				} else {
-					await renderWidget(ctx, true);
-					ctx.ui.notify(`用量卡片：${widgetMode} · ${placement === 'aboveEditor' ? '输入框上方' : '输入框下方'}`);
-				}
+				placement = nextPlacement;
+				widgetMode = nextMode;
+				await updatePlacement(ctx);
+				const where = placement === 'off' ? '已隐藏，使用 widget above 或 below 显示' : placement === 'aboveEditor' ? '输入框上方' : '输入框下方';
+				ctx.ui.notify('用量卡片：' + widgetMode + ' · ' + where);
 				return;
 			}
 			const request = reportQuery(sub === 'dashboard' ? 'overview' : sub || 'overview', parts[1], upstreamArgs);
@@ -3084,7 +3163,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 	};
 	pi.on('session_start', (event, ctx) => {
 		if (preferenceWarning && ctx.hasUI) {
-			ctx.ui.notify('无法读取 ccusage.json 中的部分设置，已使用默认值', 'warning');
+			ctx.ui.notify('无法读取 ccusage.json 中的部分设置，可用 /ccusage config repair 修复', 'warning');
 			preferenceWarning = false;
 		}
 		return resetBranch(event, ctx);

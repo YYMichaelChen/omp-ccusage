@@ -869,7 +869,86 @@ test('widget settings persist across reload, invalid commands leave the last cho
 	}
 });
 
-test('bad preferences recover without overwriting the file; write failure keeps live choice', async t => {
+test('unified settings preserve legacy choices, reset only on consent, and restore previous preferences', async t => {
+	const f = fixture(t);
+	const file = path.join(f.home, 'ccusage.json');
+	fs.writeFileSync(file, JSON.stringify({ placement: 'belowEditor', mode: 'compact', unrelated: 'private-value' }));
+	f.load();
+	await f.run('config alerts daily 10');
+	await f.run('config budget set Cloud 100 20');
+	await f.run('config widget detailed');
+	assert.equal(f.placement(), 'belowEditor');
+	assert.match(f.widget(), /本轮/);
+	const saved = fs.readFileSync(file, 'utf8');
+	await f.run('config');
+	assert.match(f.plain(), /输入框下方 · detailed[\s\S]*今日费用 \$10.00[\s\S]*Cloud · 预算 100 · 订阅 20/);
+	assert.doesNotMatch(f.plain(), /private-value/);
+	assert.equal(f.message().excludeFromContext, true);
+	f.ctx.ui.confirm = async () => false;
+	await f.run('config reset');
+	assert.equal(fs.readFileSync(file, 'utf8'), saved);
+	assert.equal(f.placement(), 'belowEditor');
+	f.ctx.ui.confirm = async () => true;
+	await f.run('config reset');
+	assert.equal(f.placement(), 'aboveEditor');
+	await f.run('config');
+	assert.match(f.plain(), /上方 · standard[\s\S]*今日费用 关闭[\s\S]*未配置服务商/);
+	await f.run('config restore');
+	assert.equal(f.placement(), 'belowEditor');
+	assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), JSON.parse(saved));
+	f.load();
+	await f.run('config');
+	assert.match(f.plain(), /Cloud · 预算 100/);
+});
+
+test('repair preserves usable sections and damaged originals; restore refuses invalid or changed files', async t => {
+	const f = fixture(t);
+	const file = path.join(f.home, 'ccusage.json');
+	const bad = JSON.stringify({ placement: 'off', mode: 'broken', alerts: { daily: 3 }, budgets: { x: { limit: -1 } } });
+	fs.writeFileSync(file, bad);
+	f.load();
+	await f.event('session_start');
+	assert.equal(f.placement(), undefined);
+	f.ctx.ui.confirm = async () => true;
+	await f.run('config repair');
+	assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { placement: 'off', mode: 'standard', alerts: { daily: 3 }, budgets: {} });
+	const damaged = fs.readdirSync(f.home).find(s => s.startsWith('ccusage.json.damaged-'));
+	assert.equal(fs.readFileSync(path.join(f.home, damaged), 'utf8'), bad);
+	await f.run('widget below');
+	fs.writeFileSync(file, '{');
+	await f.run('config restore');
+	assert.equal(f.placement(), undefined);
+	assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).alerts.daily, 3);
+	fs.writeFileSync(file + '.bak', '{');
+	await f.run('config restore');
+	assert.match(f.notifications.at(-1), /没有可用/);
+	f.ctx.ui.confirm = async () => { fs.writeFileSync(file, '{"placement":"belowEditor"}'); return true; };
+	await f.run('config reset');
+	assert.match(f.notifications.at(-1), /文件发生变化/);
+	assert.equal(fs.readFileSync(file, 'utf8'), '{"placement":"belowEditor"}');
+});
+
+test('backup errors and non-interactive recovery never replace live or saved settings', async t => {
+	const f = fixture(t);
+	await f.run('config widget below');
+	const file = path.join(f.home, 'ccusage.json');
+	const before = fs.readFileSync(file, 'utf8');
+	fs.mkdirSync(file + '.bak');
+	f.ctx.ui.confirm = async () => true;
+	for (const sub of ['widget off', 'config alerts requests 5', 'config budget set Cloud 100 1', 'config reset']) {
+		await f.run(sub);
+		assert.match(f.notifications.at(-1), /原设置未改变/);
+		assert.equal(fs.readFileSync(file, 'utf8'), before);
+		assert.equal(f.placement(), 'belowEditor');
+	}
+	assert.equal(fs.readdirSync(f.home).some(n => n.endsWith('.tmp')), false);
+	f.ctx.hasUI = false;
+	await f.run('config reset');
+	assert.match(f.notifications.at(-1), /交互确认/);
+	assert.equal(fs.readFileSync(file, 'utf8'), before);
+});
+
+test('bad preferences are not overwritten; write failure preserves last valid placement', async t => {
 	const f = fixture(t);
 	const config = path.join(f.home, 'ccusage.json');
 	for (const invalid of ['{', '{"placement":"side"}']) {
@@ -883,8 +962,8 @@ test('bad preferences recover without overwriting the file; write failure keeps 
 	fs.unlinkSync(config);
 	fs.mkdirSync(config);
 	await f.run('widget below');
-	assert.equal(f.placement(), 'belowEditor');
-	assert.ok(f.notifications.some(text => text.includes('仅本次生效')));
+	assert.equal(f.placement(), 'aboveEditor');
+	assert.match(f.notifications.at(-1), /原设置未改变/);
 	assert.deepEqual(fs.readdirSync(f.home).sort(), ['ccusage.json', 'sessions']);
 });
 

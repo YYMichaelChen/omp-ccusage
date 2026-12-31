@@ -4,7 +4,7 @@
 
 零第三方运行时依赖，所有颜色跟随当前 omp 主题（`theme` 令牌），窄终端自动收列/换布局。
 
-输入 `/ccusage ui` 打开交互式用量分析中心。开发版支持逐层查看消耗来源和本地导出，静态报表和常驻卡片仍可独立使用。参见[开发路线图](ROADMAP.md)。
+输入 `/ccusage ui` 打开交互式用量分析中心。开发版支持逐层查看消耗来源、本地导出和统一偏好管理，静态报表和常驻卡片仍可独立使用。参见[开发路线图](ROADMAP.md)。
 
 ## 效果预览
 
@@ -163,6 +163,24 @@ JSON 的 `meta` 记录日期、毫秒起止边界（左闭右开）与日志是�
 
 只导出聚合用量，不包含聊天正文、工具参数、密钥配置、响应 ID 或本地完整路径。项目保留目录短名，项目和会话编号仅在该文件内有效。CSV 文本若以公式标记起头会加单引号。分享前请检查项目短名和模型名称。
 
+### 统一偏好管理（开发版）
+
+`/ccusage config` 查看当前卡片、提醒与预算。旧命令仍可用，也可从统一入口修改，例如：
+
+```text
+/ccusage config widget compact
+/ccusage config alerts daily 10
+/ccusage config budget set openai-codex 100 20
+```
+
+| 操作 | 结果 |
+| --- | --- |
+| `/ccusage config restore` | 恢复 `ccusage.json.bak` 中的上一份有效偏好 |
+| `/ccusage config repair` | 修复损坏配置，保留可解析的有效设置，其余恢复默认 |
+| `/ccusage config reset` | 卡片恢复到输入框上方的标准模式，关闭提醒并清空预算 |
+
+三项恢复操作都需要确认，默认取消。已有有效配置在替换前备份到同目录；损坏文件不会自动覆盖，确认修复或重置时原内容另存为 `ccusage.json.damaged-…`。普通修改若失败，当前设置和原文件均保持不变。
+
 ## 命令用法
 
 窄屏卡片优先保留费用，详细模式其次保留请求数；空间不足时按整列隐藏，极窄时去掉边框。长模型名放不下时仍优先提示上游不一致。
@@ -190,6 +208,7 @@ JSON 的 `meta` 记录日期、毫秒起止边界（左闭右开）与日志是�
 | `/ccusage alerts` | 查看本地用量提醒设置，默认全部关闭 |
 | `/ccusage budget` | 本月分服务商预算、订阅支出和月末预测 |
 | `/ccusage export csv [范围]`、`/ccusage export json [范围]` | 确认后导出七类统计，默认近 30 天 |
+| `/ccusage config` | 查看或修改卡片、提醒与预算，恢复备份或默认值 |
 | `/ccusage refresh` | 丢弃所有用量缓存，立即重读今日数据；其他历史范围下次查询时重建。不改变卡片设置或日志 |
 | `/ccusage widget above` | 在输入框上方显示常驻用量卡片（默认） |
 | `/ccusage widget below` | 把常驻用量卡片移到输入框下方 |
@@ -198,7 +217,7 @@ JSON 的 `meta` 记录日期、毫秒起止边界（左闭右开）与日志是�
 | `/ccusage widget standard` | 标准模式（默认）：四行，显示会话和今日 |
 | `/ccusage widget detailed` | 详细模式：五行，增加本轮用量及各范围请求数 |
 
-`widget above`、`widget below` 和 `widget off` 会保存到当前 omp 配置目录的 `ccusage.json`（默认 `~/.omp/agent/ccusage.json`），重启或 `/reload` 后继续生效。显示模式和位置分别保存，隐藏期间切换模式不会自动打开卡片。配置损坏时回退到输入框上方；保存失败时本次设置仍生效，并显示提示。
+`widget above`、`widget below` 和 `widget off` 会保存到当前 omp 配置目录的 `ccusage.json`（默认 `~/.omp/agent/ccusage.json`），重启或 `/reload` 后继续生效。显示模式和位置分别保存，隐藏期间切换模式不会自动打开卡片。配置损坏时尽量保留有效项；保存失败时保留上次有效设置并显示提示。
 
 常驻卡片在本地运行。新生成的报表和帮助仍会显示并保存在会话历史中，但会标记为排除在模型上下文之外，不触发模型请求。升级不会改写已保存的旧报表。
 
