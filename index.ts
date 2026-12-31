@@ -370,10 +370,11 @@ function collectEntry(data: SessionData, o: unknown, file: string, turn?: TurnRe
 }
 
 function parseSessionLine(data: SessionData, line: string, file: string, index?: TurnIndex, prior?: TurnIndex): void {
-	if (!index && !line.includes('"upstream-model"') && !line.includes('"model_usage"') && !line.includes('"task"') && !(line.includes('"assistant"') && line.includes('"usage"'))) return;
+	if (!line.trim()) return;
 	let entry: unknown;
 	try { entry = JSON.parse(line); } catch {
-		if (index && line.trim()) index.current = undefined;
+		if (index) index.current = undefined;
+		data.incomplete = true;
 		return;
 	}
 	if (index && entry && typeof entry === 'object' && 'type' in entry && entry.type !== 'session') {
@@ -433,7 +434,12 @@ function mergeData(branch: SessionData, disk: SessionData, since: number, until 
 			if (o.ts >= since && o.ts < until && !observations.has(o.responseId)) observations.set(o.responseId, o);
 		}
 	}
-	return { rows, obs: [...observations.values()] };
+	return { rows, obs: [...observations.values()], incomplete: branch.incomplete || disk.incomplete,
+		missingChildren: branch.missingChildren || disk.missingChildren };
+}
+
+function incompleteLogs(data: Pick<SessionData, 'incomplete' | 'missingChildren'>): boolean {
+	return !!(data.incomplete || data.missingChildren);
 }
 
 function upstreamRate(matched: number, count: number): string {
@@ -1261,7 +1267,7 @@ async function updateFile(file: string, previous: FileCache | undefined, buffer:
 		if (base && added.children) for (const [child, ref] of added.children) {
 			if (!base.children?.has(child)) (base.children ??= new Map()).set(child, ref);
 		}
-		return { rows: data.rows, obs: data.obs, children: data.children, turns, origin, stat, offset, head, anchor, tail };
+		return { incomplete: data.incomplete || added.incomplete, rows: data.rows, obs: data.obs, children: data.children, turns, origin, stat, offset, head, anchor, tail };
 	} finally {
 		await handle.close();
 	}
@@ -1396,6 +1402,7 @@ function createUsageStore(agentDir: string) {
 				data.missingChildren = true;
 				continue;
 			}
+			if (child.incomplete) data.incomplete = true;
 			for (const part of [child, child.tail]) {
 				const turn = childTurns?.get(file);
 				for (const r of part.rows) if (r.ts >= since) data.rows.push(turn ? { ...r, ...turn } : r);
@@ -1443,7 +1450,7 @@ function createUsageStore(agentDir: string) {
 		if (current.size) await includeChildren(cache, extra, current, { childTurns });
 		const totals = turn === undefined ? emptyTotals() : sumRows(mergeData({ rows: active, obs: [] }, extra, 0).rows);
 		if (priorChildren) await includeChildren(cache, extra, new Set(priorChildren), { childTurns });
-		return { ...(extra.rows.length || extra.obs.length ? mergeData(branch, extra, 0) : branch), turn: totals, turns, currentTurnId: activeTurn?.turnId, latest, origin: data.origin, missingChildren: extra.missingChildren };
+		return { ...(extra.rows.length || extra.obs.length ? mergeData(branch, extra, 0) : branch), turn: totals, turns, currentTurnId: activeTurn?.turnId, latest, origin: data.origin, incomplete: extra.incomplete, missingChildren: extra.missingChildren };
 	}
 
 	const sessionsRoot = path.resolve(agentDir, 'sessions');
@@ -1493,6 +1500,7 @@ function createUsageStore(agentDir: string) {
 				if (!optional || (error as NodeJS.ErrnoException).code !== 'ENOENT') data.incomplete = true;
 				return;
 			}
+			if (hit.incomplete) data.incomplete = true;
 			if (hit.origin) {
 				sessions.set(file, hit.origin);
 				sessions.set(hit.origin.session, hit.origin);
@@ -1527,7 +1535,7 @@ function createUsageStore(agentDir: string) {
 
 	function readData(ctx: SessionContext, since: number, scope = scanScope(ctx)): Promise<SessionData> {
 		const root = scope.key;
-		if (pending?.root === root && pending.since <= since) return pending.promise;
+		if (pending?.root === root && pending.since === since) return pending.promise;
 		// Serialize different windows so only one scan mutates file offsets at a time.
 		const cache = logs;
 		const promise = (pending?.promise ?? Promise.resolve()).then(() => scan(cache, scope, since)).finally(() => {
@@ -1689,6 +1697,7 @@ function contextNotes(ctx: ExtensionContext, branch: BranchSnapshot): string[] {
 function efficiencyReport(ctx: ExtensionContext, branch: BranchSnapshot): Analysis {
 	const totals = sumRows(branch.rows);
 	const { notes, groups } = efficiency(branch.rows, totals, branch.turns);
+	if (branch.incomplete) notes.push('部分日志无法读取 · 统计不完整');
 	if (branch.missingChildren) notes.push('子任务日志缺失 · 仅统计已记录用量');
 	return { kind: 'analysis', subtitle: '效率与上下文 · 当前分支', summary: [{ label: '会话', totals }],
 		notes: [...notes, ...contextNotes(ctx, branch)], sections: [{ title: '请求来源', header: '类型', rows: groups }] };
@@ -1723,6 +1732,7 @@ function calendarReport(
 	const { since, until } = period;
 	const totals = sumRows(rows);
 	const { summary, notes } = comparePeriod(period, now, query.mode, rows, totals, previous);
+	if (incomplete) notes.push('日志不完整 · 仅统计已记录用量');
 	if (query.mode === 'today') {
 		const slots = groupTotals(rows, r => Math.floor(new Date(r.ts).getHours() / 5) * 5);
 		const buckets = Array.from(slots, ([hour, totals]) => {
@@ -1839,11 +1849,11 @@ async function queryReport(
 ): Promise<{ report: ReportModel; incomplete?: boolean }> {
 	const branch = await store.branchData(ctx, query.mode === 'session');
 	if (query.mode === 'turn') {
-		return { report: { kind: 'turn', subtitle: '当前分支 · 最近一轮', summary: [{ label: '本轮', totals: branch.turn, highlight: true }] } };
+		return { incomplete: incompleteLogs(branch), report: { kind: 'turn', subtitle: '当前分支 · 最近一轮', summary: [{ label: '本轮', totals: branch.turn, highlight: true }] } };
 	}
-	if (query.mode === 'session') return { report: sessionReport(branch) };
+	if (query.mode === 'session') return { incomplete: incompleteLogs(branch), report: sessionReport(branch) };
 	if (query.mode === 'upstream' && query.scope === 'session') {
-		return { report: upstreamReport(branch, '当前分支', query.filter, query.limit) };
+		return { incomplete: incompleteLogs(branch), report: upstreamReport(branch, '当前分支', query.filter, query.limit) };
 	}
 	const period = query.mode === 'upstream'
 		? historyPeriod({ mode: 'daily', days: query.scope === 'today' ? 1 : 30 }, now)
@@ -1857,8 +1867,8 @@ async function queryReport(
 			break;
 		case 'today': case 'week': case 'month': case 'monthly': {
 			const range = period.previous;
-			const previous = range && sumRows(mergeData(branch, disk, range.since, range.until).rows);
-			report = calendarReport(query, now, period, data.rows, !!disk.incomplete, previous);
+			const previous = range && !incompleteLogs(data) ? sumRows(mergeData(branch, disk, range.since, range.until).rows) : undefined;
+			report = calendarReport(query, now, period, data.rows, incompleteLogs(data), previous);
 			break;
 		}
 		case 'model': case 'overview':
@@ -1867,7 +1877,7 @@ async function queryReport(
 		default:
 			report = rollingReport(query, now, data.rows, branch.origin);
 	}
-	return { report, incomplete: disk.incomplete };
+	return { report, incomplete: incompleteLogs(data) };
 }
 
 function buildWidgetCard(snap: WidgetSnapshot, widgetMode: WidgetMode, width: number, theme: ThemeLike): string[] {
@@ -2154,7 +2164,7 @@ function dashboardRange(period: Exclude<DashboardPeriod, '自定义'>, now: Date
 async function rangeSnapshot(store: ReturnType<typeof createUsageStore>, ctx: SessionContext, range: TimeRange): Promise<DashboardData> {
 	const branch = await store.branchData(ctx, true);
 	const disk = await store.readData(ctx, range.since);
-	const { rows, obs } = mergeData(branch, disk, range.since, range.until);
+	const { rows, obs, incomplete, missingChildren } = mergeData(branch, disk, range.since, range.until);
 	const start = new Date(range.since);
 	const end = new Date(range.until - 1);
 	// Count calendar dates, not 24-hour blocks, across DST transitions.
@@ -2163,7 +2173,7 @@ async function rangeSnapshot(store: ReturnType<typeof createUsageStore>, ctx: Se
 	const trend = monthly ? monthlyTotals(rows, end, (end.getFullYear() - start.getFullYear()) * 12 + end.getMonth() - start.getMonth() + 1)
 		: dailyTotals(rows, end, days);
 	return { range, rows, obs, totals: sumRows(rows), upstream: buildUpstreamSummary(obs, rows), trend, monthly,
-		incomplete: !!disk.incomplete, missingChildren: !!(branch.missingChildren || disk.missingChildren) };
+		incomplete: !!incomplete, missingChildren: !!missingChildren };
 }
 
 function dashboardItems(data: DashboardData, page: DashboardPage): DashboardItem[] {
@@ -2556,7 +2566,7 @@ function exportMetrics(t: Totals) {
 function exportDocument(data: DashboardData) {
 	const { range, rows, totals } = data;
 	const meta = { startLocal: localDayKey(range.since), endLocal: localDayKey(range.until - 1),
-		sinceMs: range.since, untilExclusiveMs: range.until, incomplete: data.incomplete || data.missingChildren };
+		sinceMs: range.since, untilExclusiveMs: range.until, incomplete: incompleteLogs(data) };
 	const records: Record<string, string | number | null>[] = [{ section: 'total', ...exportMetrics(totals) }];
 	for (const day of data.trend) records.push({ section: 'daily', date: day.label, ...exportMetrics(day.totals) });
 	const projectIds = new Map<string, string>();
@@ -2704,8 +2714,9 @@ async function budgetReport(store: ReturnType<typeof createUsageStore>, ctx: Ses
 	const { since, until } = historyPeriod({ mode: 'month' }, now);
 	const branch = await store.branchData(ctx);
 	const disk = await store.readData(ctx, since);
-	const { rows } = mergeData(branch, disk, since, until);
-	const incomplete = disk.incomplete || disk.missingChildren || branch.missingChildren;
+	const merged = mergeData(branch, disk, since, until);
+	const { rows } = merged;
+	const incomplete = incompleteLogs(merged);
 	const providers = groupTotals(rows, r => r.provider || '');
 	for (const name of budgets.keys()) if (!providers.has(name)) providers.set(name, emptyTotals());
 	const notes: string[] = [];
@@ -3126,7 +3137,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				const data = await store.readToday(ctx, new Date(), true);
 				if (generation !== ticket) return;
 				await renderWidget(ctx);
-				if (data.incomplete) ctx.ui.notify('部分会话日志无法读取，统计可能不完整', 'warning');
+				if (incompleteLogs(data)) ctx.ui.notify('部分会话日志无法读取，统计可能不完整', 'warning');
 				else ctx.ui.notify('用量缓存已刷新');
 				return;
 			}

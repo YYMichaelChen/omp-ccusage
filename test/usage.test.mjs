@@ -770,6 +770,53 @@ test('switching to a branch without captures hides the badge but keeps global hi
 	assert.doesNotMatch(f.widget(), /上游/);
 });
 
+test('committed damage suppresses projections across cached appends, but a pending tail does not', async t => {
+	const f = fixture(t);
+	t.mock.timers.enable({ apis: ['Date'], now: +new Date(2025, 4, 10, 12) });
+	const entry = usage('a', 'a', 3);
+	fs.writeFileSync(f.file, lines(entry) + ' \r\n{"type":');
+	await f.run('month');
+	assert.match(f.plain(), /预计全月 \$/);
+	fs.appendFileSync(f.file, '\n' + lines(usage('b', 'b', 2)));
+	assert.equal((await f.run('month')).summary[0].totals.cost, 5);
+	assert.match(f.plain(), /预计全月 —/);
+	assert.match(f.notifications.at(-1), /不完整/);
+	fs.appendFileSync(f.file, lines(usage('c', 'c', 1)));
+	await f.run('budget');
+	assert.match(f.plain(), /日志不完整[\s\S]*月末预测 —/);
+	let target;
+	f.ctx.ui.confirm = async (_, file) => { target = file; return true; };
+	await f.run('export json 7');
+	assert.equal(JSON.parse(fs.readFileSync(target)).meta.incomplete, true);
+	fs.writeFileSync(f.file, lines(entry));
+	await f.run('month');
+	assert.match(f.plain(), /预计全月 \$/);
+});
+
+test('missing and corrupt task transcripts invalidate forecasts until recovered on disk and branch', async t => {
+	const f = fixture(t);
+	t.mock.timers.enable({ apis: ['Date'], now: +new Date(2025, 4, 10, 12) });
+	const task = { type: 'message', id: 'tool', timestamp: Date.now(), message: {
+		role: 'toolResult', toolName: 'task', details: { async: { jobId: 'worker' } },
+	} };
+	fs.writeFileSync(f.file, lines(usage('a', 'a', 4), task));
+	await f.run('month');
+	assert.match(f.plain(), /预计全月 —/);
+	assert.match(f.notifications.at(-1), /不完整/);
+	fs.unlinkSync(f.file);
+	f.branch.push(usage('b', 'b', 3), task);
+	await f.run('month');
+	assert.match(f.plain(), /预计全月 —/);
+	const child = path.join(f.file.slice(0, -6), 'worker.jsonl');
+	fs.mkdirSync(path.dirname(child));
+	fs.writeFileSync(child, 'broken\n' + lines(usage('c', 'c', 2)));
+	assert.equal((await f.run('month')).summary[0].totals.cost, 5);
+	assert.match(f.plain(), /预计全月 —/);
+	fs.writeFileSync(child, lines(usage('c', 'c', 2)));
+	await f.run('month');
+	assert.match(f.plain(), /预计全月 \$/);
+});
+
 test('append across UTF-8 and chunk boundaries, unfinished line and final newline', async t => {
 	const f = fixture(t);
 	const first = usage('a', '1', 1);
