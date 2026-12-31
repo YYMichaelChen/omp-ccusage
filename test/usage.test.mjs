@@ -1431,6 +1431,33 @@ test('month end compares only overlapping dates, leaving full totals unchanged',
 	assert.doesNotMatch(f.plain(), /预计全月|同期/);
 });
 
+test('orchestration tokens join the billed buckets once without repricing or treating totalTokens as an extra amount', async t => {
+	const f = fixture(t);
+	const r = usage('main', 'r', { total: 4, input: 2, cacheRead: 1, output: 1 });
+	r.message.provider = 'remote';
+	Object.assign(r.message.usage, { orchestration: { input: 10, output: 7, cacheRead: 10 }, totalTokens: 130 });
+	f.branch.push(prompt('u'), r, upstream('r'));
+	fs.writeFileSync(f.file, lines(r));
+	const expected = { requests: 1, input: 20, output: 10, cacheRead: 100, cacheWrite: 0, cost: 4 };
+	for (const mode of ['today', 'turn', 'session', 'provider', 'cache']) {
+		assert.deepEqual((await f.run(mode)).summary[0].totals, expected, mode);
+	}
+	assert.match(f.plain(), /缓存 83\.3%[\s\S]*总输入 120[\s\S]*预计净节省 \$9\.00/);
+	assert.equal((await f.run('up')).recent[0].cost, 4);
+	let target;
+	f.ctx.ui.confirm = async (_, file) => { target = file; return true; };
+	await f.run('export json 7');
+	const { records } = JSON.parse(fs.readFileSync(target));
+	const c = records.find(r => r.section === 'cache');
+	assert.deepEqual([c.inputTokens, c.outputTokens, c.cacheReadTokens, c.costUsd, c.estimatedNetUsd], [20, 10, 100, 4, 9]);
+	const extra = { input: 1, output: 2, cost: 3, orchestration: { output: 5 } };
+	f.branch.push({ type: 'model_usage', id: 'aux', timestamp: Date.now(), usage: extra },
+		{ type: 'message', id: 'task', timestamp: Date.now(), message: { role: 'toolResult', toolName: 'task', details: {
+			usage: extra, results: [{ requests: 2 }],
+		} } });
+	assert.deepEqual((await f.run('turn')).summary[0].totals, { ...expected, requests: 4, input: 22, output: 24, cost: 10 });
+});
+
 test('cache benefits use each request price and include writes, not just read hit rate', async t => {
 	const f = fixture(t);
 	const a = usage('a', 'r', { total: 3, input: 1, cacheRead: 0.5, cacheWrite: 1.5 });

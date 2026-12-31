@@ -49,6 +49,7 @@ interface UsageFields {
 	cost?: unknown;
 	tokensMissing?: unknown;
 	cacheReadMissing?: unknown;
+	orchestration?: { input?: unknown; output?: unknown; cacheRead?: unknown };
 }
 
 interface UsageRow {
@@ -200,6 +201,8 @@ function recordedPrice(value: unknown): number | undefined {
 function toUsageRow(ts: number, model: unknown, u: UsageFields, responseId?: unknown): UsageRow {
 	const tokensMissing = u.tokensMissing === true;
 	const cacheReadMissing = tokensMissing || u.cacheReadMissing === true;
+	// The host splits orchestration counters out, but already includes them in cost.
+	const extra = u.orchestration;
 	const rawCost = tokensMissing ? undefined : u.cost;
 	const value = rawCost && typeof rawCost === 'object' && 'total' in rawCost ? rawCost.total : rawCost;
 	const cost = typeof value === 'number' && Number.isFinite(value) ? value : undefined;
@@ -211,9 +214,9 @@ function toUsageRow(ts: number, model: unknown, u: UsageFields, responseId?: unk
 		...(typeof responseId === 'string' && responseId ? { responseId } : {}),
 		usage: {
 			tokensMissing, cacheReadMissing,
-			input: tokensMissing ? 0 : toNum(u.input),
-			output: tokensMissing ? 0 : toNum(u.output),
-			cacheRead: cacheReadMissing ? 0 : toNum(u.cacheRead),
+			input: tokensMissing ? 0 : toNum(u.input) + toNum(extra?.input),
+			output: tokensMissing ? 0 : toNum(u.output) + toNum(extra?.output),
+			cacheRead: cacheReadMissing ? 0 : toNum(u.cacheRead) + toNum(extra?.cacheRead),
 			cacheWrite: tokensMissing ? 0 : toNum(u.cacheWrite),
 			cost,
 		},
