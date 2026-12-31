@@ -1186,6 +1186,21 @@ async function updateFile(file: string, previous: FileCache | undefined, buffer:
 	}
 }
 
+// Only descend through sibling <agent>.jsonl / <agent>/ pairs. Artifact
+// directories can contain unrelated files and are not independent sessions.
+async function hasRecentChild(folder: string, since: number): Promise<boolean> {
+	const contents = await fs.promises.readdir(folder, { withFileTypes: true });
+	const nested = new Set(contents.filter(d => d.isDirectory()).map(d => d.name));
+	for (const item of contents) {
+		if (!item.isFile() || !item.name.endsWith('.jsonl')) continue;
+		const file = path.join(folder, item.name);
+		if ((await fs.promises.stat(file)).mtimeMs >= since) return true;
+		const stem = item.name.slice(0, -6);
+		if (nested.has(stem) && await hasRecentChild(path.join(folder, stem), since)) return true;
+	}
+	return false;
+}
+
 function isReportModel(v: unknown): v is ReportModel {
 	if (typeof v !== 'object' || v === null || !('kind' in v) || !('subtitle' in v)) return false;
 	const kind = v.kind;
@@ -1226,7 +1241,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 	let cursor: { file: string; index: number; id: string; data: SessionData; turn?: number; priorChildren?: Set<string>; turns: number; childTurns: Map<string, number> } | undefined;
 	const childReads = new Map<string, Promise<FileCache | undefined>>();
 
-	async function includeChildren(data: SessionData, files: Set<string>, seen?: Set<string>, roots?: Map<string, Origin>, childTurns?: Map<string, number>): Promise<void> {
+	async function includeChildren(data: SessionData, files: Set<string>, seen?: Set<string>, roots?: Map<string, Origin>, childTurns?: Map<string, number>, since = 0): Promise<void> {
 		for (const file of files) {
 			seen?.add(file);
 			const owner = roots?.get(file) ?? data.origin;
@@ -1249,8 +1264,8 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			if (!child) continue;
 			for (const part of [child, child.tail]) {
 				const turn = childTurns?.get(file);
-				for (const r of part.rows) data.rows.push(turn ? { ...r, turn } : r);
-				for (const o of part.obs) data.obs.push(o);
+				for (const r of part.rows) if (r.ts >= since) data.rows.push(turn ? { ...r, turn } : r);
+				for (const o of part.obs) if (o.ts >= since) data.obs.push(o);
 				if (part.children) for (const nested of part.children) {
 					files.add(nested);
 					if (owner) roots?.set(nested, owner);
@@ -1323,10 +1338,11 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		for (const dir of dirs) {
 			if (!dir.isDirectory()) continue;
 			const folder = path.join(root, dir.name);
-			let files: string[];
-			try { files = await fs.promises.readdir(folder); }
+			let files: fs.Dirent[];
+			try { files = await fs.promises.readdir(folder, { withFileTypes: true }); }
 			catch { data.incomplete = true; continue; }
-			for (const name of files) {
+			const subdirs = new Set(files.filter(item => item.isDirectory()).map(item => item.name));
+			for (const { name } of files) {
 				if (!name.endsWith('.jsonl')) continue;
 				const file = path.join(folder, name);
 				let hit = cache.get(file);
@@ -1334,7 +1350,10 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 					const st = await fs.promises.stat(file);
 					if (!st.isFile()) continue;
 					seen.add(file);
-					if (st.mtimeMs < since) continue;
+					if (st.mtimeMs < since) {
+						const stem = name.slice(0, -6);
+						if (!subdirs.has(stem) || !await hasRecentChild(path.join(folder, stem), since)) continue;
+					}
 					if (!hit || hit.stat.mtimeMs !== st.mtimeMs || hit.stat.ctimeMs !== st.ctimeMs || hit.stat.size !== st.size || hit.stat.ino !== st.ino) {
 						hit = await updateFile(file, hit, buffer ??= Buffer.allocUnsafe(256 * 1024));
 						cache.set(file, hit);
@@ -1351,7 +1370,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				}
 			}
 		}
-		if (roots.size) await includeChildren(data, new Set(roots.keys()), seen, roots);
+		if (roots.size) await includeChildren(data, new Set(roots.keys()), seen, roots, undefined, since);
 		data.lineage = { sessions };
 		for (const file of cache.keys()) if (!seen.has(file)) cache.delete(file);
 		return data;

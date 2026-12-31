@@ -321,6 +321,38 @@ test('turn covers tool loops, retries, interruptions, resume and branch changes'
 	assert.equal((await f.run('turn')).summary[0].totals.cost, 6);
 });
 
+test('a fresh nested transcript counts across midnight even if both its ancestors are idle', async t => {
+	const f = fixture(t);
+	const now = +new Date(2026, 0, 1, 1);
+	t.mock.timers.enable({ apis: ['Date'], now });
+	const past = new Date(2025, 11, 28, 23);
+	const spawn = id => ({ type: 'message', id, timestamp: +past, message: {
+		role: 'toolResult', toolName: 'task', details: { async: { jobId: id } },
+	} });
+	const main = f.file + '.old.jsonl';
+	const folder = main.slice(0, -6);
+	const child = path.join(folder, 'worker.jsonl');
+	const nested = path.join(folder, 'worker', 'sub.jsonl');
+	fs.mkdirSync(path.dirname(nested), { recursive: true });
+	fs.writeFileSync(main, lines({ type: 'session', cwd: '/work/owner' }, usage('a', 'parent', 20, +past), spawn('worker')));
+	fs.writeFileSync(child, lines(usage('b', 'old', 3, +past), spawn('sub')));
+	fs.writeFileSync(nested, lines(usage('c', 'sub', 7)));
+	for (const file of [main, child]) fs.utimesSync(file, past, past);
+	fs.utimesSync(nested, new Date(now), new Date(now));
+	await f.event('session_start');
+	assert.match(f.widget(), /今日.*\$7.00/);
+	fs.appendFileSync(child, lines(usage('d', 'worker', 5)));
+	fs.utimesSync(child, new Date(now), new Date(now));
+	fs.writeFileSync(path.join(folder, 'unlinked.jsonl'), lines(usage('u', 'unlinked', 80)));
+	for (const mode of ['daily 1', 'today', '', 'week', 'month', 'project 1']) {
+		const report = await f.run(mode);
+		assert.equal(report.summary[0].totals.cost, 12, mode);
+		if (mode === 'project 1') assert.equal(report.sections[0].rows[0].label, 'owner');
+	}
+	assert.equal((await f.run('daily 7')).summary[0].totals.cost, 35);
+	fs.unlinkSync(nested);
+	assert.equal((await f.run('daily 1')).summary[0].totals.cost, 5);
+});
 test('task rollup and async transcript are each charged once to their initiating turn', async t => {
 	const f = fixture(t);
 	const folder = f.file.slice(0, -6);
