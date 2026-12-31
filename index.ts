@@ -468,23 +468,28 @@ function linkCaptures(rows: UsageRow[], obs: ObsRow[]): LinkedCapture[] {
 	return [...linked.values()];
 }
 
+// Keep the same first-wins policy in report merges and live counters.
+class RowIndex {
+	private readonly responses = new Set<string>();
+	private readonly entries = new Set<string>();
+
+	accept(row: UsageRow, key = responseKey(row)): boolean {
+		if (row.entryId && this.entries.has(row.entryId) || key && this.responses.has(key)) return false;
+		if (key) this.responses.add(key);
+		if (row.entryId) this.entries.add(row.entryId);
+		return true;
+	}
+}
+
 // Branch entries come first: a write to disk may still be pending.
 function mergeData(branch: SessionData, disk: SessionData, since: number, until = Infinity): SessionData {
-	const responses = new Set<string>();
-	const entries = new Set<string>();
+	const index = new RowIndex();
 	const rows: UsageRow[] = [];
 	const observations = new Map<string, ObsRow>();
 	for (const source of [branch, disk]) {
 		for (const r of source.rows) {
-			if (r.ts < since || r.ts >= until || (r.entryId && entries.has(r.entryId))) continue;
-			if (disk.lineage && inheritedRow(r, disk)) continue;
-			const key = responseKey(r);
-			if (key) {
-				if (responses.has(key)) continue;
-				responses.add(key);
-			}
-			if (r.entryId) entries.add(r.entryId);
-			rows.push(r);
+			if (r.ts < since || r.ts >= until || inheritedRow(r, disk)) continue;
+			if (index.accept(r)) rows.push(r);
 		}
 		for (const o of source.obs) {
 			if (o.ts < since || o.ts >= until || inheritedRow(o, disk)) continue;
@@ -1368,6 +1373,31 @@ async function hasRecentChild(folder: string, since: number): Promise<boolean> {
 // repopulate the cache after a manual refresh or session rewrite.
 class LogCache extends Map<string, FileCache> {
 	readonly childReads = new Map<string, Promise<FileCache | undefined>>();
+	private sourceBytes = 0;
+
+	override delete(file: string): boolean {
+		const hit = this.get(file);
+		if (!hit) return false;
+		this.sourceBytes -= hit.stat.size;
+		return super.delete(file);
+	}
+
+	// Bound retained history, not query results. Prefer recent logs over scan
+	// order so opening a wide report cannot evict the entire active working set.
+	remember(file: string, hit: FileCache): void {
+		const limit = 64 * 1024 * 1024;
+		this.delete(file);
+		if (hit.stat.size > limit) return;
+		this.set(file, hit);
+		this.sourceBytes += hit.stat.size;
+		while (this.size > 128 || this.sourceBytes > limit) {
+			let oldest = file, time = hit.stat.mtimeMs;
+			for (const [key, entry] of this) {
+				if (entry.stat.mtimeMs < time) { oldest = key; time = entry.stat.mtimeMs; }
+			}
+			this.delete(oldest);
+		}
+	}
 }
 
 function isReportModel(v: unknown): v is ReportModel {
@@ -1436,12 +1466,84 @@ function reportQuery(mode: ReportQuery['mode'], arg: string | undefined, options
 	}
 }
 
+interface BranchCursor {
+	file: string;
+	index: number;
+	id: string;
+	data: SessionData;
+	turn?: number;
+	priorChildren?: Set<string>;
+	turns: number;
+	current?: TurnRef;
+	live?: LiveTotals;
+}
+
+class LiveTotals {
+	private readonly session = new RowIndex();
+	private readonly totals = emptyTotals();
+	private readonly rows: UsageRow[] = [];
+	private processed = 0;
+	private turnStart?: number;
+	private turnIndex = new RowIndex();
+	private turn = emptyTotals();
+	private day?: { disk: SessionData; since: number; until: number; index: RowIndex; totals: Totals };
+
+	// A new disk snapshot (including a day change) invalidates only the daily sum.
+	// On a collision rebuild in branch-first order: a skipped disk duplicate may
+	// itself have hidden another row, so subtracting just its cost isn't enough.
+	private daily(disk: SessionData, now: Date, added: number): Totals {
+		if (this.day?.disk === disk) {
+			const { since, until, index, totals } = this.day;
+			let conflict = false;
+			for (let i = added; i < this.rows.length; i++) {
+				const r = this.rows[i];
+				if (r.ts < since || r.ts >= until || inheritedRow(r, disk)) continue;
+				if (!index.accept(r)) { conflict = true; break; }
+				addUsage(totals, r);
+			}
+			if (!conflict) return totals;
+		}
+		const since = startOfLocalDay(now), until = startOfLocalDay(now, 1);
+		const index = new RowIndex(), totals = emptyTotals();
+		for (const rows of [this.rows, disk.rows]) for (const r of rows) {
+			if (r.ts >= since && r.ts < until && !inheritedRow(r, disk) && index.accept(r)) addUsage(totals, r);
+		}
+		this.day = { disk, since, until, index, totals };
+		return totals;
+	}
+
+	update({ data, turn, turns, current }: BranchCursor, disk: SessionData | undefined, now: Date) {
+		if (this.turnStart !== turn) {
+			this.turnStart = turn;
+			this.turn = emptyTotals();
+			this.turnIndex = new RowIndex();
+		}
+		const added = this.rows.length;
+		for (; this.processed < data.rows.length; this.processed++) {
+			const r = data.rows[this.processed];
+			if (r.ts < 0) continue;
+			const key = responseKey(r);
+			if (turn !== undefined && this.processed >= turn && this.turnIndex.accept(r, key)) addUsage(this.turn, r);
+			if (!this.session.accept(r, key)) continue;
+			this.rows.push(r);
+			addUsage(this.totals, r);
+		}
+		// Only the synchronous alert check consumes these rows. A mounted widget
+		// must instead retain immutable totals until the next successful refresh.
+		const branch: BranchSnapshot = { rows: this.rows, obs: data.obs, turn: { ...this.turn }, turns,
+			currentTurnId: current?.turnId, latest: data.obs.at(-1), origin: data.origin };
+		if (!disk) this.day = undefined;
+		const snap = disk && { turn: branch.turn, session: { ...this.totals }, today: { ...this.daily(disk, now, added) }, up: branch.latest };
+		return { branch, snap };
+	}
+}
+
 // Collection owns file caches, in-flight reads and the incremental branch cursor.
 function createUsageStore(agentDir: string) {
 	let logs = new LogCache();
 	let todayCache: { root: string; midnight: number; scanned: number; data: SessionData } | undefined;
 	let pending: { root: string; since: number; promise: Promise<SessionData> } | undefined;
-	let cursor: { file: string; index: number; id: string; data: SessionData; turn?: number; priorChildren?: Set<string>; turns: number; current?: TurnRef } | undefined;
+	let cursor: BranchCursor | undefined;
 
 	function invalidateLogs() {
 		logs = new LogCache();
@@ -1464,7 +1566,7 @@ function createUsageStore(agentDir: string) {
 					const hit = cache.get(file);
 					if (hit && hit.stat.ino === st.ino && hit.stat.size === st.size && hit.stat.mtimeMs === st.mtimeMs && hit.stat.ctimeMs === st.ctimeMs) return hit;
 					const updated = await updateFile(file, hit, Buffer.allocUnsafe(256 * 1024), owner);
-					cache.set(file, updated);
+					cache.remember(file, updated);
 					return updated;
 				}).catch(error => {
 					cache.delete(file);
@@ -1492,7 +1594,7 @@ function createUsageStore(agentDir: string) {
 		}
 	}
 
-	async function branchData(ctx: SessionContext, analyzeTurns = false): Promise<BranchSnapshot> {
+	function branchCursor(ctx: SessionContext): BranchCursor {
 		const file = ctx.sessionManager.getSessionFile();
 		const source = file ? path.resolve(file) : '';
 		const entries = ctx.sessionManager.getBranch();
@@ -1514,7 +1616,25 @@ function createUsageStore(agentDir: string) {
 		}
 		cursor.index = entries.length;
 		cursor.id = entries.at(-1)?.id ?? '';
-		const { data, turn, turns, priorChildren, current: activeTurn } = cursor;
+		return cursor;
+	}
+
+	async function liveUsage(ctx: SessionContext, disk: SessionData | undefined, now: Date) {
+		const state = branchCursor(ctx);
+		if (!state.data.children) return (state.live ??= new LiveTotals()).update(state, disk, now);
+		// Child transcripts can grow or be rewritten without a parent event.
+		state.live = undefined;
+		const branch = await resolveBranch(state, false);
+		const snap = disk && widgetSnapshot(branch, disk, now);
+		return { branch, snap };
+	}
+
+	function branchData(ctx: SessionContext, analyzeTurns = false): Promise<BranchSnapshot> {
+		return resolveBranch(branchCursor(ctx), analyzeTurns);
+	}
+
+	async function resolveBranch(state: BranchCursor, analyzeTurns: boolean): Promise<BranchSnapshot> {
+		const { data, turn, turns, priorChildren, current: activeTurn } = state;
 		const cache = logs;
 		const childTurns = analyzeTurns && data.children ? new Map(data.children) : undefined;
 		const latest = data.obs.at(-1);
@@ -1570,7 +1690,7 @@ function createUsageStore(agentDir: string) {
 				}
 				if (!hit || hit.stat.mtimeMs !== st.mtimeMs || hit.stat.ctimeMs !== st.ctimeMs || hit.stat.size !== st.size || hit.stat.ino !== st.ino) {
 					hit = await updateFile(file, hit, buffer ??= Buffer.allocUnsafe(256 * 1024));
-					cache.set(file, hit);
+					cache.remember(file, hit);
 				}
 			} catch (error) {
 				if (!optional || (error as NodeJS.ErrnoException).code !== 'ENOENT') data.incomplete = true;
@@ -1634,7 +1754,7 @@ function createUsageStore(agentDir: string) {
 		return data;
 	}
 
-	return { branchData, readData, readToday, invalidateLogs, resetBranch() { cursor = undefined; todayCache = undefined; } };
+	return { branchData, liveUsage, readData, readToday, invalidateLogs, resetBranch() { cursor = undefined; todayCache = undefined; } };
 }
 
 // All ranges are local-time, half-open. The comparison may require a wider
@@ -2920,15 +3040,17 @@ function alertStatus(r: AlertRules): string {
 }
 
 function createAlertMonitor() {
-	const events = new Set<string>();
+	const events = new Map<string, Set<string>>();
 	const last = new Map<string, number>();
 	return (rules: AlertRules, branch: BranchSnapshot, today: Totals | undefined, now: Date) => {
 		const messages: string[] = [];
 		const session = branch.origin?.file || branch.origin?.session || '';
 		function emit(rule: string, event: string, text: string) {
-			const key = rule + '\0' + event;
-			if (events.has(key)) return;
-			events.add(key);
+			let recent = events.get(rule);
+			if (!recent) events.set(rule, recent = new Set());
+			if (recent.has(event)) return;
+			recent.add(event);
+			if (recent.size > 4096) recent.delete(recent.values().next().value!);
 			const previous = last.get(rule);
 			if (previous !== undefined && +now - previous < (rules.cooldown ?? 300) * 1000) return;
 			last.set(rule, +now);
@@ -3187,9 +3309,8 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		const now = new Date();
 		const disk = show || (notify && rules.daily) ? await store.readToday(ctx, now, force) : undefined;
 		if (generation !== ticket) return;
-		const branch = await store.branchData(ctx);
+		const { branch, snap } = await store.liveUsage(ctx, disk, now);
 		if (generation !== ticket) return;
-		const snap = disk && widgetSnapshot(branch, disk, now);
 		if (notify && rules === alerts) {
 			const notices = monitor(rules, branch, snap?.today, now);
 			if (notices.length) ctx.ui.notify('用量提醒 · ' + terminalText(notices.join(' · ')), 'warning');

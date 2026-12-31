@@ -1182,6 +1182,91 @@ test('manual refresh and compaction rebuild unchanged sample regions without cha
 	await f.run('refresh bad');
 	assert.match(f.notifications.at(-1), /参数过多/);
 });
+test('live counters reconcile a pending response with disk, preserve per-turn identity and reset after a rewind', async t => {
+	const f = fixture(t);
+	const request = (id, response, cost) => {
+		const row = usage(id, response, cost);
+		row.message.provider = 'cloud';
+		return row;
+	};
+	fs.writeFileSync(f.file, lines(request('disk', 'shared', 8), request('other', 'other', 3)));
+	f.branch.push(prompt('first'), request('a', 'a', 1));
+	await f.run('widget detailed');
+	const end = () => f.event('message_end', { message: { role: 'assistant' } });
+	const check = (turn, session, today) => {
+		const card = f.widget(128);
+		for (const [key, value] of [['本轮', turn], ['会话', session], ['今日', today]]) {
+			assert.ok(card.split('\n').find(l => l.includes(key))?.includes('$' + value + '.00'), card);
+		}
+	};
+	check(1, 1, 12);
+	f.branch.push(request('pending', 'shared', 2), request('copy', 'shared', 5));
+	await end(); check(3, 3, 6);
+	f.branch.push(prompt('next'), request('b', 'a', 7));
+	await f.run('session'); await end(); check(7, 3, 6);
+	f.branch.push(request('new', 'new', 4), request('new', 'second-id', 9));
+	await end(); await f.event('turn_end'); check(11, 7, 10);
+	f.branch.splice(2, f.branch.length - 2, prompt('fork'), request('c', 'c', 5));
+	await end(); check(5, 6, 17);
+	f.branch.push(prompt('empty'));
+	await f.event('turn_end'); check(0, 6, 17);
+});
+
+test('late child appends update the live session even without new parent rows', async t => {
+	const f = fixture(t);
+	const dir = f.file.slice(0, -6);
+	fs.mkdirSync(dir);
+	f.branch.push(prompt('first'), usage('a', 'a', 2));
+	await f.run('widget detailed');
+	f.branch.push({ type: 'message', id: 'child', timestamp: Date.now(), message: {
+		role: 'toolResult', toolName: 'task', details: { async: { jobId: 'worker' } },
+	} });
+	const child = path.join(dir, 'worker.jsonl');
+	fs.writeFileSync(child, lines(usage('child', 'b', 3)));
+	await f.event('turn_end');
+	assert.match(f.widget(), /本轮.*\$5\.00[\s\S]*今日.*\$5\.00/);
+	f.branch.push(prompt('second'), usage('c', 'c', 4));
+	await f.event('turn_end');
+	fs.appendFileSync(child, lines(usage('late', 'late', 6)));
+	await f.event('turn_end');
+	assert.match(f.widget(), /本轮.*\$4\.00[\s\S]*会话.*\$15\.00[\s\S]*今日.*\$15\.00/);
+});
+
+test('evicted history is reread without dropping costs or displacing recent logs', async t => {
+	const f = fixture(t);
+	const old = path.join(path.dirname(f.file), 'old.jsonl');
+	fs.writeFileSync(old, lines(usage('old', 'old', 3)));
+	fs.utimesSync(old, Date.now() / 1000 - 120, Date.now() / 1000 - 120);
+	for (let i = 0; i < 128; i++) fs.writeFileSync(f.file + i + '.jsonl', lines(usage('a' + i, 'a' + i, 1)));
+	const total = async () => (await f.run('daily 7')).summary[0].totals.cost;
+	assert.equal(await total(), 131);
+	const open = t.mock.method(fs.promises, 'open');
+	assert.equal(await total(), 131);
+	assert.deepEqual(open.mock.calls.map(c => c.arguments[0]), [old]);
+	fs.appendFileSync(old, lines(usage('late', 'late', 2)));
+	assert.equal(await total(), 133);
+	assert.equal(await total(), 133);
+});
+
+test('busy per-turn alerts cannot evict the day or repeat the current turn after cooldown', async t => {
+	const f = fixture(t);
+	t.mock.timers.enable({ apis: ['Date'], now: +new Date(2025, 6, 2, 12) });
+	await f.run('widget off'); await f.run('alerts daily 1'); await f.run('alerts requests 1');
+	f.notifications.length = 0;
+	for (let i = 0; i < 4098; i++) {
+		f.branch.push(prompt('turn' + i), usage('r' + i, 'id' + i, 1));
+		await f.event('turn_end');
+	}
+	t.mock.timers.tick(301000);
+	await f.event('turn_end');
+	assert.equal(f.notifications.length, 1);
+	f.branch.length = 2;
+	await f.event('turn_end');
+	assert.equal(f.notifications.length, 2);
+	assert.match(f.notifications[1], /本轮 1 请求/);
+	assert.doesNotMatch(f.notifications[1], /今日费用/);
+});
+
 test('a stale async scan cannot overwrite a branch change or a hidden card', async t => {
 	const f = fixture(t);
 	fs.writeFileSync(f.file, lines(usage('disk', 'r', 1)));
