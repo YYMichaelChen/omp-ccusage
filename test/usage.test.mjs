@@ -583,6 +583,51 @@ test('local JSON and CSV share aggregate totals, calendar boundaries, safe names
 	assert.equal(day.meta.startLocal, '2024-03-01');
 });
 
+test('both export formats hide embedded paths, sensitive aliases and fallback session directories without changing totals', async t => {
+	const f = fixture(t);
+	const privateNames = [
+		'local:/Users/private-alias/file.gguf', 'model=/home/private-alias/file', 'dir(~/private-alias/file)',
+		'local:C:\\Users\\private-alias\\model', 'alias=D:/private-alias/model', 'net:\\\\server\\private-alias\\m',
+		'file:///private-alias', 'dir=..\\private-alias', 'path=%2Fprivate-alias', 'token=private-alias',
+		'Bearer private-alias', 'alias:sk-private-alias', 'api_key:private-alias', 'tok\x1ben=private-alias',
+	];
+	const records = [];
+	for (const [i, name] of privateNames.entries()) {
+		const e = usage('e' + i, 'r' + i, 1);
+		e.message.model = name;
+		e.message.provider = name;
+		const o = upstream('r' + i, name);
+		o.data.requested = name;
+		records.push(e, o);
+	}
+	const dir = path.join(f.home, 'sessions', '--Users-private-alias-work--');
+	fs.mkdirSync(dir);
+	fs.writeFileSync(path.join(dir, 'saved.jsonl'), lines(...records));
+	const safe = usage('safe', 'normal', 5);
+	safe.message.model = 'org/model-v2:latest';
+	f.ctx.sessionManager.getCwd = () => '/home/private-alias/demo';
+	f.branch.push(safe);
+	let target;
+	f.ctx.ui.confirm = async (_, file) => { target = file; return true; };
+	for (const format of ['json', 'csv']) {
+		await f.run('export ' + format + ' 7');
+		const text = fs.readFileSync(target, 'utf8');
+		assert.doesNotMatch(text, /private-alias/);
+		assert.match(text, /org\/model-v2:latest/);
+		assert.match(text, /\[redacted\]/);
+		if (format === 'json') {
+			const { records: rows } = JSON.parse(text);
+			assert.equal(rows[0].costUsd, privateNames.length + 5);
+			assert.deepEqual(rows.filter(r => r.section === 'project').map(r => r.name), ['demo', null]);
+			assert.equal(rows.filter(r => r.section === 'model' && r.model === '[redacted]').length, privateNames.length);
+			for (const row of rows.filter(r => r.section === 'upstream')) {
+				assert.equal(row.requested, '[redacted]');
+				assert.equal(row.reported, '[redacted]');
+			}
+		}
+	}
+});
+
 test('export requires a valid range and confirmation and never replaces a concurrent file', async t => {
 	const f = fixture(t);
 	let calls = 0, target;

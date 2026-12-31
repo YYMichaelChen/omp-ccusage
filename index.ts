@@ -242,6 +242,7 @@ function toObsRow(ts: number, data: unknown): ObsRow | undefined {
 interface Origin {
 	file: string;
 	project: string;
+	hasCwd: boolean;
 	session: string;
 	parent?: string;
 	branchOf?: string;
@@ -271,7 +272,7 @@ function projectKey(cwd: string): string {
 }
 
 function makeOrigin(file: string, cwd?: string, session?: string): Origin {
-	return { file, project: cwd ? projectKey(cwd) : path.dirname(file), session: session || path.basename(file, '.jsonl') || '临时会话' };
+	return { file, hasCwd: !!cwd, project: cwd ? projectKey(cwd) : path.dirname(file), session: session || path.basename(file, '.jsonl') || '临时会话' };
 }
 
 function projectLabel(key: string): string {
@@ -324,7 +325,10 @@ function collectEntry(data: SessionData, o: unknown, file: string, turn?: TurnRe
 	if (!o || typeof o !== 'object' || !('type' in o)) return;
 	if (o.type === 'session') {
 		if (data.origin?.file === file) {
-			if ('cwd' in o && typeof o.cwd === 'string' && o.cwd) data.origin.project = projectKey(o.cwd);
+			if ('cwd' in o && typeof o.cwd === 'string' && o.cwd) {
+				data.origin.project = projectKey(o.cwd);
+				data.origin.hasCwd = true;
+			}
 			if ('id' in o && typeof o.id === 'string' && o.id) data.origin.session = o.id;
 			if ('parentSession' in o || 'branchOf' in o || 'continuationOf' in o) readAncestry(data.origin, o);
 		}
@@ -2608,10 +2612,17 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 const exportOptions = [['csv', '电子表格 · 近 N 天或 YYYY-MM'], ['json', '结构化数据 · 近 N 天或 YYYY-MM']];
 
 // Export only aggregate fields. Never serialize a UsageRow, Origin or captured response.
+// Only a conventional namespace/model identifier may contain a slash. Local
+// paths can be embedded in free-form aliases, not just at the start of a field.
+const namespacedModel = /^@?[\p{L}\p{N}_][\p{L}\p{N}_.-]*\/[\p{L}\p{N}_][\p{L}\p{N}_.:+-]*$/u;
+const sensitiveName = /bearer\s|\bsk-|gh[pousr]_|github_pat_|\bhf_|(?:token|secret|password|api[_-]?key|authorization|credential)\s*[:=]/i;
+
 function exportName(value?: string): string | null {
 	if (!value) return null;
-	if (/(?:^|\s)(?:[a-z]:[\\/]|[\\/]|~[\\/])|:\/\/|(?:bearer\s|\bsk-|gh[pousr]_|github_pat_|(?:token|secret|password|api[_-]?key)\s*[:=])/i.test(value)) return '[redacted]';
-	return value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '');
+	const name = value.normalize('NFKC');
+	if (/[\\\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\p{Bidi_Control}\u200b\ufeff]|%2f|%5c/iu.test(name) ||
+		(name.includes('/') && !namespacedModel.test(name)) || sensitiveName.test(name)) return '[redacted]';
+	return value;
 }
 
 function exportCost(t: Totals | UpstreamPair) {
@@ -2632,22 +2643,27 @@ function exportDocument(data: DashboardData) {
 		sinceMs: range.since, untilExclusiveMs: range.until, incomplete: incompleteLogs(data) };
 	const records: Record<string, string | number | null>[] = [{ section: 'total', ...exportMetrics(totals) }];
 	for (const day of data.trend) records.push({ section: 'daily', date: day.label, ...exportMetrics(day.totals) });
-	const projectIds = new Map<string, string>();
-	for (const [key, t] of groupTotals(rows, r => r.origin?.project ?? '')) {
-		const project = 'P' + (projectIds.size + 1);
-		projectIds.set(key, project);
-		records.push({ section: 'project', project, name: exportName(projectLabel(key)), ...exportMetrics(t) });
-	}
+	const projects = new Map<string, { id: string; name: string | null; totals: Totals }>();
 	const sessions = new Map<string, { project: string; totals: Totals }>();
 	for (const row of rows) {
-		const key = row.origin?.file ?? '';
-		let session = sessions.get(key);
+		const key = row.origin?.project ?? '';
+		let project = projects.get(key);
+		if (!project) {
+			// A fallback session directory can encode the entire working path.
+			const name = row.origin?.hasCwd ? exportName(path.win32.basename(key)) : null;
+			project = { id: 'P' + (projects.size + 1), name, totals: emptyTotals() };
+			projects.set(key, project);
+		}
+		addUsage(project.totals, row);
+		const file = row.origin?.file ?? '';
+		let session = sessions.get(file);
 		if (!session) {
-			session = { project: projectIds.get(row.origin?.project ?? '')!, totals: emptyTotals() };
-			sessions.set(key, session);
+			session = { project: project.id, totals: emptyTotals() };
+			sessions.set(file, session);
 		}
 		addUsage(session.totals, row);
 	}
+	for (const p of projects.values()) records.push({ section: 'project', project: p.id, name: p.name, ...exportMetrics(p.totals) });
 	let index = 0;
 	for (const s of sessions.values()) records.push({ section: 'session', project: s.project, session: 'S' + ++index, ...exportMetrics(s.totals) });
 	for (const m of modelTotals(rows)) records.push({ section: 'model', model: exportName(m.model), ...exportMetrics(m.totals) });
