@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import register from '../index.ts';
 
 const theme = {
@@ -73,6 +74,151 @@ function upstream(responseId, reported = 'model') {
 function lines(...records) {
 	return records.map(record => JSON.stringify(record)).join('\n') + '\n';
 }
+
+async function panel(f, command = 'ui') {
+	let view, closed = false, height = 30;
+	let painted = Promise.withResolvers();
+	const started = Promise.withResolvers();
+	f.ctx.ui.custom = async factory => {
+		const exit = Promise.withResolvers();
+		view = factory({ size: () => ({ rows: height }), requestRender: () => painted.resolve() }, theme, {}, () => {
+			closed = true;
+			view.dispose();
+			exit.resolve();
+		});
+		started.resolve();
+		await exit.promise;
+	};
+	const mounted = f.run(command);
+	await started.promise;
+	const text = (w = 100, h = 30) => { height = h; return view.render(w).join('\n'); };
+	while (text().includes('正在读取')) {
+		painted = Promise.withResolvers();
+		await painted.promise;
+	}
+	return { text, key: k => view.handleInput(k), closed: () => closed, mounted };
+}
+
+test('dashboard uses one deduplicated range on eight pages and leaves no model message', async t => {
+	const f = fixture(t);
+	const entry = usage('a', 'r', 7);
+	entry.message.provider = 'cloud';
+	fs.writeFileSync(f.file, lines(entry, upstream('r', 'other'), usage('old', 'o', 9, Date.now() - 10 * 86400000)));
+	f.branch.push(entry);
+	const expected = (await f.run('daily 7')).summary[0].totals;
+	const p = await panel(f, 'dashboard');
+	for (const [page, value] of [['总览', '项目排名'], ['项目', 'project'], ['会话', 'session'], ['模型', 'model'], ['服务商', 'cloud'], ['缓存', '缓存读取'], ['上游', 'model → other'], ['趋势', '每日趋势']]) {
+		const text = p.text();
+		assert.ok(text.includes('[' + page + ']') && text.includes(value), text);
+		assert.ok(text.includes('$' + expected.cost.toFixed(2)) && text.includes('近 7 天'));
+		await p.key('\r');
+		assert.match(p.text(), /详情/);
+		await p.key('\x1b');
+		await p.key('\x1b[C');
+	}
+	await p.key('\x1b');
+	await p.mounted;
+	assert.equal(p.closed(), true);
+	assert.equal(f.message(), undefined);
+});
+
+test('local calendar presets, custom leap-day range, cancellation and refresh keep the active page', async t => {
+	t.mock.timers.enable({ apis: ['Date'], now: +new Date(2024, 2, 4, 12) });
+	const f = fixture(t);
+	for (const [i, date] of [new Date(2024, 2, 4), new Date(2024, 2, 3), new Date(2024, 1, 29, 23, 59), new Date(2024, 1, 10)].entries()) {
+		f.branch.push(usage(String(i), String(i), 2 ** i, +date));
+	}
+	const p = await panel(f);
+	await p.key('\x1b[C');
+	for (const [name, cost] of [['近 7 天', 7], ['本月', 3], ['近 30 天', 15], ['上月', 12]]) {
+		assert.ok(p.text().includes(name) && p.text().includes('$' + cost + '.00'));
+		await p.key('\t');
+	}
+	for (const bad of ['2024-02-30 2024-03-01', '2024-03-02 2024-03-01', '2024-03-01 2024-03-05']) {
+		await p.key(bad);
+		await p.key('\r');
+		assert.match(p.text(), /日期无效/);
+		await p.key('\x1b');
+		assert.match(p.text(), /上月/);
+		await p.key('c');
+	}
+	await p.key('\x1b[200~2024-02-29 2024-02-29\x1b[201~');
+	await p.key('\r');
+	assert.match(p.text(), /自定义[\s\S]*\[项目\][\s\S]*\$4.00/);
+	f.branch.push(usage('late', 'late', 5, +new Date(2024, 1, 29)));
+	await p.key('R');
+	assert.match(p.text(), /\$9.00/);
+	for (const [name, cost] of [['今日', 1], ['昨日', 2], ['本周', 1]]) {
+		await p.key('\t');
+		assert.ok(p.text().includes(name) && p.text().includes('$' + cost + '.00'));
+	}
+	await p.key('\x1b');
+	await p.mounted;
+});
+
+test('dashboard marks unreadable history, recovers on refresh and ignores stale date loads', async t => {
+	const f = fixture(t);
+	const sessions = path.join(f.home, 'sessions');
+	fs.renameSync(sessions, sessions + '-saved');
+	fs.writeFileSync(sessions, 'not a directory');
+	f.branch.push(usage('active', 'active', 3));
+	const p = await panel(f);
+	assert.match(p.text(), /统计不完整[\s\S]*\$3\.00/);
+	fs.unlinkSync(sessions);
+	fs.renameSync(sessions + '-saved', sessions);
+	fs.writeFileSync(f.file, lines(usage('disk', 'disk', 2)));
+	await p.key('r');
+	assert.doesNotMatch(p.text(), /统计不完整/);
+	assert.match(p.text(), /\$5\.00/);
+	await Promise.all([p.key('\t'), p.key('\t'), p.key('\t')]);
+	assert.match(p.text(), /‹ 上月 ›[\s\S]*暂无记录/);
+	await p.key('c');
+	await p.key('2020-01-01 2021-01-31');
+	await p.key('\r');
+	assert.match(p.text(), /月费用/);
+	await p.key('\x1b');
+	await p.mounted;
+});
+
+test('dashboard adapts to resize, sorts, searches, scrolls and distinguishes unknown spend', async t => {
+	const f = fixture(t);
+	const p = await panel(f);
+	assert.match(p.text(), /暂无记录/);
+	for (let i = 0; i < 25; i++) {
+		const r = usage('r' + i, 'id' + i, i ? 26 - i : undefined);
+		r.message.model = '模型' + String(i).padStart(2, '0');
+		f.branch.push(r);
+	}
+	await p.key('r');
+	await p.key('?');
+	assert.match(p.text(), /快捷键/);
+	await p.key('\x1b');
+	for (let i = 0; i < 3; i++) await p.key('\x1b[C');
+	assert.match(p.text(), /≥\$/);
+	for (const [width, height] of [[30, 14], [45, 18], [100, 32]]) {
+		const rows = stripVTControlCharacters(p.text(width, height)).split('\n');
+		assert.match(rows.at(-1), /Esc 退出/);
+		assert.ok(rows.length <= height);
+		for (const line of rows) assert.ok([...line].reduce((s, c) => s + (/\p{Script=Han}/u.test(c) ? 2 : 1), 0) <= width, line);
+	}
+	await p.key('\x1b[6~');
+	assert.match(p.text(), /› 模型2/);
+	for (let i = 0; i < 3; i++) await p.key('s');
+	assert.match(p.text(), /名称[\s\S]*› 模型00/);
+	await p.key('/'); await p.key('模型00'); await p.key('\r');
+	assert.match(p.text(), /1\/1 /);
+	await p.key('\r');
+	assert.match(p.text(), /等效费用 +—/);
+	await p.key('\x1b'); await p.key('\x1b');
+	assert.match(p.text(), /1\/25/);
+	await p.key('/'); await p.key('absent'); await p.key('\r');
+	assert.match(p.text(), /无匹配/);
+	await p.key('\x1b'); await p.key('\x1b');
+	await p.mounted;
+	f.ctx.hasUI = false;
+	assert.equal((await f.run('ui')).kind, 'overview');
+	assert.equal(f.message().excludeFromContext, true);
+});
 
 test('help and long reports remain visible but excluded from subsequent model context', async t => {
 	const f = fixture(t);

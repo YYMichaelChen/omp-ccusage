@@ -6,6 +6,7 @@ import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 const WIDGET_KEY = 'ccusage-meter';
 
 const commands = [
+	['dashboard', '交互式用量分析中心（ui）'],
 	['turn', '本轮请求、Token、缓存和费用'],
 	['today', '今日按模型和时段汇总'],
 	['daily', '最近 N 天明细（默认 30，上限 365）'],
@@ -33,7 +34,7 @@ const widgetOptions = [
 	['above', '显示在输入框上方'], ['below', '显示在输入框下方'], ['off', '隐藏卡片'],
 	['compact', '极简 · 单行'], ['standard', '标准 · 会话和今日'], ['detailed', '详细 · 增加本轮和请求数'],
 ];
-const aliases = new Map([['今日', 'today'], ['day', 'daily'], ['up', 'upstream'], ['?', 'help']]);
+const aliases = new Map([['ui', 'dashboard'], ['今日', 'today'], ['day', 'daily'], ['up', 'upstream'], ['?', 'help']]);
 
 interface UsageFields {
 	input: unknown;
@@ -1586,12 +1587,7 @@ function calendarReport(
 	const label = monthly ? '近 ' + query.months + ' 个月' : query.mode === 'week' ? '本周' : monthKey(month);
 	let periods: MetricRow[];
 	if (monthly) {
-		periods = Array.from({ length: query.months }, (_, i) => ({ label: monthKey(monthStart(now, -i)), totals: emptyTotals() }));
-		for (const row of rows) {
-			const d = new Date(row.ts);
-			const i = 12 * (now.getFullYear() - d.getFullYear()) + now.getMonth() - d.getMonth();
-			addUsage(periods[i].totals, row);
-		}
+		periods = monthlyTotals(rows, now, query.months);
 	} else {
 		periods = dailyTotals(rows, end, query.mode === 'week' ? (now.getDay() + 6) % 7 + 1 : end.getDate());
 		periods[0].today = !!period.previous;
@@ -1629,32 +1625,14 @@ function rollingReport(query: RollingQuery, now: Date, rows: UsageRow[], origin?
 			sections: [{ title: '服务商费用排名', header: '服务商', rows: providers }, { title: '同名模型按服务商拆分', header: '服务商 / 模型', rows: models }] };
 	}
 	if (mode === 'sessions') {
-		const origins = new Map<string, Origin>();
-		const sessions = ranked(rows, r => {
-			if (r.origin) origins.set(r.origin.file, r.origin);
-			return r.origin?.file ?? '';
-		});
-		const top = sessions.slice(0, 20);
-		for (const row of top) {
-			const origin = origins.get(row.label);
-			row.label = origin ? origin.session.replace(/[\x00-\x1f\x7f]/g, '').slice(-10) + ' · ' + projectLabel(origin.project) : '未知';
-		}
+		const { top, count } = rankedSessions(rows, 20);
 		return { kind: 'analysis', subtitle: '会话排名 · 近 ' + days + ' 天', summary: [{ label: '合计', totals: sumRows(rows) }], notes: [],
-			sections: [{ title: '高消耗会话 · 前 20 / 共 ' + sessions.length, header: '会话 · 项目', rows: top }] };
+			sections: [{ title: '高消耗会话 · 前 20 / 共 ' + count, header: '会话 · 项目', rows: top }] };
 	}
 	if (mode === 'project') {
 		const { current } = query;
 		const selected = current ? rows.filter(r => r.origin?.project === origin?.project || r.origin?.file === origin?.file) : rows;
-		const projects = ranked(selected, r => r.origin?.project ?? '未知');
-		const names = new Map<string, number>();
-		for (const p of projects) {
-			const name = projectLabel(p.label);
-			names.set(name, (names.get(name) ?? 0) + 1);
-		}
-		for (const p of projects) {
-			const name = projectLabel(p.label);
-			p.label = names.get(name) === 1 ? name : p.label.replace(/[\x00-\x1f\x7f]/g, '');
-		}
+		const projects = rankedProjects(selected);
 		return { kind: 'analysis', subtitle: (current ? '当前项目' : '项目排名') + ' · 近 ' + days + ' 天',
 			summary: [{ label: '合计', totals: sumRows(selected) }], notes: [],
 			sections: [{ title: '按费用排序', header: '项目', rows: projects }] };
@@ -1823,6 +1801,382 @@ function buildWidgetCard(snap: WidgetSnapshot, widgetMode: WidgetMode, width: nu
 	return [topLine, ...rows, bottomFrameBorder('', outerW, theme)];
 }
 
+function monthlyTotals(rows: UsageRow[], now: Date, months: number): MetricRow[] {
+	const periods = Array.from({ length: months }, (_, i) => ({ label: monthKey(monthStart(now, -i)), totals: emptyTotals() }));
+	for (const row of rows) {
+		const d = new Date(row.ts);
+		const i = 12 * (now.getFullYear() - d.getFullYear()) + now.getMonth() - d.getMonth();
+		addUsage(periods[i].totals, row);
+	}
+	return periods;
+}
+
+function rankedSessions(rows: UsageRow[], limit?: number): { top: MetricRow[]; count: number } {
+	const origins = new Map<string, Origin>();
+	const sessions = ranked(rows, r => {
+		if (r.origin) origins.set(r.origin.file, r.origin);
+		return r.origin?.file ?? '';
+	});
+	const top = limit === undefined ? sessions : sessions.slice(0, limit);
+	for (const row of top) {
+		const origin = origins.get(row.label);
+		row.label = origin ? origin.session.replace(/[\x00-\x1f\x7f]/g, '').slice(-10) + ' · ' + projectLabel(origin.project) : '未知';
+	}
+	return { top, count: sessions.length };
+}
+
+function rankedProjects(selected: UsageRow[]): MetricRow[] {
+	const projects = ranked(selected, r => r.origin?.project ?? '未知');
+	const names = new Map<string, number>();
+	for (const p of projects) {
+		const name = projectLabel(p.label);
+		names.set(name, (names.get(name) ?? 0) + 1);
+	}
+	for (const p of projects) {
+		const name = projectLabel(p.label);
+		p.label = names.get(name) === 1 ? name : p.label.replace(/[\x00-\x1f\x7f]/g, '');
+	}
+	return projects;
+}
+
+const dashboardPages = ['总览', '项目', '会话', '模型', '服务商', '缓存', '上游', '趋势'] as const;
+type DashboardPage = typeof dashboardPages[number];
+const dashboardPeriods = ['今日', '昨日', '本周', '近 7 天', '本月', '近 30 天', '上月', '自定义'] as const;
+type DashboardPeriod = typeof dashboardPeriods[number];
+type DashboardItem = MetricRow | { label: string; pair: UpstreamPair };
+interface DashboardData {
+	period: DashboardPeriod;
+	range: TimeRange;
+	totals: Totals;
+	upstream: UpstreamSummary;
+	rows: UsageRow[];
+	trend: MetricRow[];
+	monthly: boolean;
+	incomplete: boolean;
+}
+
+function customRange(input: string, now: Date): TimeRange | undefined {
+	const dates = /^([1-9]\d{3}-\d{2}-\d{2})\s+([1-9]\d{3}-\d{2}-\d{2})$/.exec(input.trim());
+	if (!dates) return;
+	const start = new Date(dates[1] + 'T00:00:00');
+	const end = new Date(dates[2] + 'T00:00:00');
+	if (localDayKey(+start) !== dates[1] || localDayKey(+end) !== dates[2] || start > end || end > now) return;
+	return { since: +start, until: startOfLocalDay(end, 1) };
+}
+
+function dashboardRange(period: Exclude<DashboardPeriod, '自定义'>, now: Date): TimeRange {
+	switch (period) {
+		case '今日': return historyPeriod({ mode: 'today' }, now);
+		case '昨日': return { since: startOfLocalDay(now, -1), until: startOfLocalDay(now) };
+		case '本周': return historyPeriod({ mode: 'week' }, now);
+		case '本月': return historyPeriod({ mode: 'month' }, now);
+		case '上月': return historyPeriod({ mode: 'month', month: monthKey(monthStart(now, -1)) }, now);
+		default: return historyPeriod({ mode: 'daily', days: period === '近 7 天' ? 7 : 30 }, now);
+	}
+}
+
+// One deduplicated snapshot per range. Page switches, search and sorting are local.
+async function dashboardData(store: ReturnType<typeof createUsageStore>, ctx: SessionContext, period: DashboardPeriod, range: TimeRange): Promise<DashboardData> {
+	const branch = await store.branchData(ctx);
+	const disk = await store.readData(ctx, range.since);
+	const { rows, obs } = mergeData(branch, disk, range.since, range.until);
+	const start = new Date(range.since);
+	const end = new Date(range.until - 1);
+	// Count calendar dates, not 24-hour blocks, across DST transitions.
+	const days = 1 + (Date.UTC(end.getFullYear(), end.getMonth(), end.getDate()) - Date.UTC(start.getFullYear(), start.getMonth(), start.getDate())) / 86400000;
+	const monthly = days > 366;
+	const trend = monthly ? monthlyTotals(rows, end, (end.getFullYear() - start.getFullYear()) * 12 + end.getMonth() - start.getMonth() + 1)
+		: dailyTotals(rows, end, days);
+	return { period, range, rows, totals: sumRows(rows), upstream: buildUpstreamSummary(obs, rows), trend, monthly, incomplete: !!disk.incomplete };
+}
+
+function dashboardItems(data: DashboardData, page: DashboardPage): DashboardItem[] {
+	const { rows } = data;
+	switch (page) {
+		case '总览': case '项目': return rankedProjects(rows);
+		case '会话': return rankedSessions(rows).top;
+		case '模型': return modelTotals(rows).map(({ model, totals }) => ({ label: model, totals }));
+		case '服务商': return ranked(rows, r => r.provider || '未知');
+		case '缓存': return ranked(rows, r => (r.provider ? r.provider + ' / ' : '') + r.model);
+		case '上游': return data.upstream.pairs.map(pair => ({ label: (pair.requested || '未知') + ' → ' + (pair.reported || '未返回'), pair }));
+		case '趋势': return data.totals.requests ? data.trend : [];
+	}
+}
+
+function dashboardTrend(series: MetricRow[], width: number, theme: ThemeLike): string {
+	const points = Math.min(series.length, Math.max(1, width));
+	const costs = Array.from({ length: points }, () => ({ cost: 0, missing: false }));
+	for (let i = 0; i < series.length; i++) {
+		const slot = costs[Math.floor(i * points / series.length)];
+		const t = series[series.length - 1 - i].totals;
+		slot.cost += t.cost;
+		if (t.unknownCosts) slot.missing = true;
+	}
+	const peak = Math.max(0, ...costs.map(s => s.cost));
+	return theme.fg('accent', costs.map(s => s.missing ? '?' : !s.cost ? '·' : '▁▂▃▄▅▆▇█'[Math.ceil(8 * s.cost / peak) - 1]).join(''));
+}
+
+const dashboardSorts = ['默认', '费用', '次数', '名称'] as const;
+const dashboardHelp = [
+	'← →   切换页面，保留时间范围', '↑ ↓   选择一行，PgUp / PgDn 翻页', 'Enter   查看选中项详情',
+	'Tab / Shift+Tab   后一个 / 前一个时间范围', 'C   自定义起止日期（包含首尾两天）',
+	'/   搜索当前列表，Enter 应用，Esc 取消', 'S   切换默认、费用、次数、名称排序',
+	'R   重新读取日志并刷新所选范围', 'Esc   返回、清除搜索或关闭面板',
+	'费用为 API 等效估算。— 未知，≥ 已知小计。', '趋势从左到右，? 表示该段费用不完整。',
+];
+
+function itemDetails(item: DashboardItem): string[] {
+	if ('pair' in item) {
+		const p = item.pair;
+		return [item.label, '请求模型  ' + (p.requested || '未知'), '返回模型  ' + (p.reported || '未返回'),
+			'捕获次数  ' + p.count, '涉及费用  ' + totalCost(p), '来源  ' + (p.source || '—')];
+	}
+	const t = item.totals;
+	return [item.label, '等效费用  ' + totalCost(t), '请求次数  ' + t.requests,
+		'非缓存输入  ' + t.input, '输出  ' + t.output, '缓存命中率  ' + hitRate(t),
+		'缓存读取  ' + t.cacheRead, '缓存写入  ' + t.cacheWrite, '总输入  ' + (t.input + t.cacheRead + t.cacheWrite),
+		'费用未知的请求  ' + (t.unknownCosts ?? 0)];
+}
+
+function dashboardTable(items: DashboardItem[], page: DashboardPage, width: number, theme: ThemeLike, selected: number, peak: number): string[] {
+	const pairs = page === '上游';
+	const title = page === '总览' ? '项目' : pairs ? '请求 → 返回' : page === '趋势' ? '日期' : page;
+	const costW = Math.max(7, ...items.map(i => plainWidth(totalCost('pair' in i ? i.pair : i.totals))));
+	const count = width >= 37;
+	const tokens = !pairs && width >= 72;
+	const cache = !pairs && width >= 49;
+	const status = pairs && width >= 48;
+	const bar = width >= 88 && !pairs;
+	const labelW = Math.max(1, width - 4 - costW - (count ? 10 : 0) - (tokens ? 22 : 0) - (cache || status ? 10 : 0) - (bar ? 16 : 0));
+	const right = (text: string, size: number) => '  ' + fitPlain(text, size, 'right');
+	const header = '  ' + fitPlain(title, labelW) + (count ? right(pairs ? '捕获' : '请求', 8) : '')
+		+ (tokens ? right('输入', 9) + right('输出', 9) : '') + (cache ? right('命中率', 8) : '')
+		+ (status ? right('状态', 8) : '') + right('费用', costW) + (bar ? '  相对费用' : '');
+	const lines = [theme.style('muted strong', header)];
+	for (const [i, item] of items.entries()) {
+		const active = i === selected;
+		const prefix = (active ? '› ' : '  ') + fitPlain(item.label, labelW);
+		let line = active ? theme.style('accent strong', prefix) : prefix;
+		if ('pair' in item) {
+			const p = item.pair;
+			if (count) line += right(String(p.count), 8);
+			if (status) line += '  ' + padLeftAnsi(upstreamStatus(p, theme), 8);
+			line += styleCost(theme, right(totalCost(p), costW));
+		} else {
+			const t = item.totals;
+			if (count) line += right(String(t.requests), 8);
+			if (tokens) line += right(fmtTokens(t.input), 9) + right(fmtTokens(t.output), 9);
+			if (cache) line += '  ' + padLeftAnsi(styleCache(theme, t), 8);
+			line += styleCost(theme, right(totalCost(t), costW));
+			if (bar) line += '  ' + (totalCost(t) === '—' ? theme.fg('dim', '—') : barStr(peak ? t.cost / peak : 0, 14, theme));
+		}
+		lines.push(line);
+	}
+	return lines;
+}
+
+function dashboardKey(raw: string): string {
+	const code = /^\x1b\[(\d+)(?:;1(?::1)?)?u$/.exec(raw);
+	if (code && +code[1] <= 0x10ffff) raw = String.fromCodePoint(+code[1]);
+	if (/^\x1b(?:O|\[)(?:1;1)?[ABCD]$/.test(raw)) return ({ A: 'up', B: 'down', C: 'right', D: 'left' } as const)[raw.at(-1) as 'A' | 'B' | 'C' | 'D'];
+	switch (raw) {
+		case '\r': case '\n': return 'enter';
+		case '\x1b': case '\x03': return 'escape';
+		case '\x7f': case '\b': return 'backspace';
+		case '\t': return 'tab';
+		case '\x1b[Z': case '\x1b[9;2u': return 'backtab';
+		case '\x1b[5~': return 'pgup';
+		case '\x1b[6~': return 'pgdown';
+		default: return raw;
+	}
+}
+
+async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof createUsageStore>, invalidateLogs: () => void) {
+	await ctx.ui.custom<void>((ui, theme, _keys, done) => {
+		let data: DashboardData | undefined;
+		let page: DashboardPage = '总览';
+		let period: DashboardPeriod = '近 7 天';
+		let custom: TimeRange | undefined;
+		let mode: 'list' | 'search' | 'dates' | 'detail' | 'help' = 'list';
+		let sequence = 0, selected = 0, offset = 0, capacity = 1, sort = 0, scroll = 0, maxScroll = 0;
+		let filter = '', input = '', error = '';
+		let items: DashboardItem[] = [], visible: DashboardItem[] = [];
+		let peak = 0;
+		let notes: string[] = [];
+
+		function updateList() {
+			const term = filter.toLowerCase();
+			visible = term ? items.filter(item => item.label.toLowerCase().includes(term)) : sort ? items.slice() : items;
+			if (sort === 1) visible.sort((a, b) => ('pair' in b ? b.pair : b.totals).cost - ('pair' in a ? a.pair : a.totals).cost);
+			if (sort === 2) visible.sort((a, b) => ('pair' in b ? b.pair.count : b.totals.requests) - ('pair' in a ? a.pair.count : a.totals.requests));
+			if (sort === 3) visible.sort((a, b) => a.label.localeCompare(b.label));
+			selected = offset = 0;
+		}
+
+		function changePage(next: DashboardPage) {
+			if (next !== page) {
+				filter = '';
+				sort = 0;
+			}
+			page = next;
+			if (!data) return;
+			items = dashboardItems(data, page);
+			if (page !== '趋势') {
+				for (const item of items) item.label = item.label.replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+			}
+			peak = items.reduce((max, item) => 'totals' in item ? Math.max(max, item.totals.cost) : max, 0);
+			const up = data.upstream;
+			notes = page === '缓存' ? cacheNotes(data.rows, data.totals)
+				: page === '上游' ? [`捕获 ${up.count}   覆盖率 ${up.coverage}   有效返回率 ${up.returnRate}   一致率 ${up.rate}`,
+					`一致 ${up.matched}   不一致 ${up.mismatch}   未返回 ${up.missing}   请求未知 ${up.unidentified}`] : [];
+			updateList();
+		}
+
+		async function load() {
+			const ticket = ++sequence;
+			const range = period === '自定义' ? custom! : dashboardRange(period, new Date());
+			data = undefined;
+			error = '';
+			mode = 'list';
+			ui.requestRender();
+			try {
+				const result = await dashboardData(store, ctx, period, range);
+				if (ticket !== sequence) return;
+				data = result;
+				changePage(page);
+			} catch (e) {
+				if (ticket !== sequence) return;
+				error = '读取失败 · R 重试：' + (e instanceof Error ? e.message : String(e));
+			}
+			ui.requestRender();
+		}
+
+		function render(width: number): string[] {
+			const height = Math.max(1, ui.size().rows - 1);
+			const w = Math.min(120, Math.max(0, width - (width >= 44 ? 4 : 0)));
+			if (w < 22 || height < 9) return [truncatePlain('请放大终端 · Esc 退出', w)];
+			const pad = ' '.repeat(Math.max(0, Math.floor((width - w) / 2)));
+			const accent = (text: string) => theme.style('accent strong', text);
+			const muted = (text: string) => theme.fg('muted', text);
+			const rail = theme.fg('borderMuted', '─'.repeat(w));
+			const frame = (lines: string[]) => lines.slice(0, height).map(s => pad + padAnsi(s, w));
+			const compact = w < 54 || height < 16;
+			const title = w < 44 ? 'CCUsage' : 'CCUsage  /  用量分析中心';
+			const dates = data && w >= 68 ? localDayKey(data.range.since) + ' — ' + localDayKey(data.range.until - 1) + '   ' : '';
+			const header = accent(title) + muted(fitPlain(dates + '‹ ' + period + ' ›', w - plainWidth(title), 'right'));
+			if (!data) return frame([header, rail, error ? theme.fg('warning', error) : muted('正在读取本地日志…'), 'Esc 关闭']);
+			const index = dashboardPages.indexOf(page);
+			const tabs = w >= 65 ? dashboardPages.map(p => p === page ? accent('[' + p + ']') : muted(' ' + p + ' ')).join('  ')
+				: accent('‹ ' + page + ' ›') + muted('   ' + (index + 1) + '/8  ·  Tab 时间');
+			const lines = [header, tabs];
+			if (!compact) lines.push(rail);
+			if (data.incomplete) lines.push(theme.fg('warning', '部分日志无法读取 · 统计不完整'));
+			if (mode === 'search' || mode === 'dates') {
+				lines.push(accent(mode === 'dates' ? '自定义日期' : '搜索 · ' + page));
+				if (mode === 'dates') lines.push(...wrapPlain('YYYY-MM-DD YYYY-MM-DD  含起止两天', w));
+				lines.push('› ' + input.slice(-Math.max(1, w - 4)) + accent('▏'));
+				if (error) lines.push(theme.fg('warning', error));
+				lines.push(muted('Enter 确定   Esc 取消'));
+				return frame(lines);
+			}
+			if (mode === 'detail' || mode === 'help') {
+				lines.push(accent(mode === 'help' ? '快捷键' : page + ' · 详情'));
+				const content = (mode === 'help' ? dashboardHelp : itemDetails(visible[selected]))
+					.flatMap(s => wrapPlain(s.replace(/[\x00-\x1f\x7f-\x9f]/g, ''), w));
+				const room = Math.max(1, height - lines.length - 2);
+				maxScroll = Math.max(0, content.length - room);
+				scroll = Math.min(scroll, maxScroll);
+				lines.push(...content.slice(scroll, scroll + room), rail, muted((maxScroll ? '↑↓ 滚动   ' : '') + 'Esc 返回'));
+				return frame(lines);
+			}
+			const t = data.totals;
+			const values = [totalCost(t), String(t.requests), hitRate(t), data.upstream.rate];
+			if (!compact) {
+				const span = Math.floor(w / 4);
+				lines.push(muted(['API 等效费用', '请求次数', '缓存命中率', '上游一致率'].map(s => fitPlain(s, span)).join('')));
+				lines.push(values.map((s, i) => padAnsi(i === 2 ? styleCache(theme, t) : s === '—' ? muted(s) : boldOf(theme, s), span)).join(''));
+			} else lines.push(accent(values[0]) + '  ' + t.requests + ' 请求  ' + styleCache(theme, t));
+			if (w < 68 && height >= 15) lines.push(muted(localDayKey(data.range.since) + ' — ' + localDayKey(data.range.until - 1)));
+			if ((page === '总览' || page === '趋势') && height >= 16) {
+				lines.push(muted(data.monthly ? '月费用  ' : '日费用  ') + dashboardTrend(data.trend, Math.max(1, w - 10), theme));
+			}
+			for (const note of notes) {
+				const wrapped = wrapPlain(note, w);
+				if (lines.length + wrapped.length <= height - 6) lines.push(...wrapped);
+			}
+			if (!compact) lines.push(rail);
+			const name = page === '总览' ? '项目排名' : page === '趋势' ? (data.monthly ? '月度趋势' : '每日趋势') : page;
+			const pos = (visible.length ? selected + 1 : 0) + '/' + visible.length;
+			lines.push(accent(name) + muted('  ' + pos + '  ' + dashboardSorts[sort] + (filter ? '  /' + filter : '')));
+			const footer = [
+				'←→ 页面  ↑↓ 选择  Tab 时间  C 日期  Enter 详情  / 搜索  S 排序  R 刷新  ? 帮助  Esc 退出',
+				'←→ 页面  Tab 时间  Enter 详情  / 搜索  S 排序  R 刷新  ? 帮助  Esc 退出',
+				'←→ 页面  Tab 时间  Enter 详情  ? 帮助  Esc 退出',
+				'? 帮助  Esc 退出',
+			].find(text => plainWidth(text) <= w) ?? 'Esc';
+			capacity = Math.max(1, height - lines.length - 3);
+			offset = Math.max(0, Math.min(Math.max(selected - capacity + 1, offset), selected, visible.length - capacity));
+			if (visible.length) lines.push(...dashboardTable(visible.slice(offset, offset + capacity), page, w, theme, selected - offset, peak));
+			else lines.push(muted(filter ? '无匹配记录 · Esc 清除搜索' : page === '上游' ? '暂无上游捕获记录' : '此范围暂无记录'));
+			while (lines.length < height - 2) lines.push('');
+			lines.push(rail, muted(footer));
+			return frame(lines);
+		}
+
+		void load();
+		return {
+			render,
+			dispose() { sequence++; },
+			handleInput(raw: string) {
+				const key = dashboardKey(raw);
+				if (key === 'escape') {
+					if (mode !== 'list') { mode = 'list'; error = ''; }
+					else if (filter) { filter = ''; updateList(); }
+					else { sequence++; done(); return; }
+				} else if (mode === 'search' || mode === 'dates') {
+					error = '';
+					if (key === 'enter') {
+						if (mode === 'search') {
+							filter = input.trim();
+							mode = 'list';
+							updateList();
+						} else {
+							const range = customRange(input, new Date());
+							if (!range) error = '日期无效、倒序或晚于今天';
+							else { custom = range; period = '自定义'; return load(); }
+						}
+					} else if (key === 'backspace') input = Array.from(input).slice(0, -1).join('');
+					else {
+						const text = raw.startsWith('\x1b[200~') ? raw.slice(6, -6) : raw.startsWith('\x1b') && key === raw ? '' : key === raw || key.length === 1 ? key : '';
+						input = (input + text.replace(/[\x00-\x1f\x7f-\x9f]/g, '')).slice(0, 128);
+					}
+				} else if (mode === 'detail' || mode === 'help') {
+					if (key === 'up') scroll = Math.max(0, scroll - 1);
+					if (key === 'down') scroll = Math.min(maxScroll, scroll + 1);
+				} else if (key.toLowerCase() === 'r') {
+					invalidateLogs();
+					return load();
+				} else if (key === 'tab' || key === 'backtab' || key.toLowerCase() === 'c') {
+					const i = dashboardPeriods.indexOf(period);
+					const next = key.toLowerCase() === 'c' ? '自定义' : dashboardPeriods[(i + (key === 'backtab' ? -1 : 1) + dashboardPeriods.length) % dashboardPeriods.length];
+					if (next === '自定义') { if (!data) return; mode = 'dates'; input = ''; }
+					else { period = next; return load(); }
+				} else if (!data) return;
+				else if (key === 'left' || key === 'right') {
+					const i = dashboardPages.indexOf(page);
+					changePage(dashboardPages[(i + (key === 'left' ? -1 : 1) + dashboardPages.length) % dashboardPages.length]);
+				} else if (key === 'up' || key === 'pgup') selected = Math.max(0, selected - (key === 'up' ? 1 : capacity));
+				else if (key === 'down' || key === 'pgdown') selected = Math.max(0, Math.min(visible.length - 1, selected + (key === 'down' ? 1 : capacity)));
+				else if (key === 'enter' && visible.length) { mode = 'detail'; scroll = 0; }
+				else if (key === '?') { mode = 'help'; scroll = 0; }
+				else if (key === '/') { mode = 'search'; input = filter; }
+				else if (key.toLowerCase() === 's') { sort = (sort + 1) % dashboardSorts.length; updateList(); }
+				ui.requestRender();
+			},
+		};
+	}, { overlay: true, fullscreen: true });
+}
+
 export default function ccusageMeter(pi: ExtensionAPI) {
 	const profile = process.env.OMP_PROFILE;
 	const agentDir = profile && path.basename(profile) === profile && profile !== '..' && profile !== '.'
@@ -1950,6 +2304,9 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				ctx.ui.notify(numeric ? '用法：/ccusage ' + sub + ' [正整数]' : '参数过多，请查看 /ccusage help', 'warning');
 				return;
 			}
+			if (sub === 'dashboard' && ctx.hasUI && typeof ctx.ui.custom === 'function') {
+				return openDashboard(ctx, store, invalidateLogs);
+			}
 			if (sub === 'refresh') {
 				invalidateLogs();
 				const ticket = generation;
@@ -1967,7 +2324,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 					'  up [today|session] [mismatch|missing] [N] · 不一致 / 未返回',
 					'/ccusage widget <选项>  当前：' + widgetMode + ' · ' + placement,
 					...widgetOptions.map(([name, description]) => '  ' + name + '  ' + description),
-					'别名：今日 = today · day = daily · up = upstream · ? = help',
+					'别名：ui = dashboard · 今日 = today · day = daily · up = upstream · ? = help',
 				].join('\n');
 				await displayReport(content);
 				return;
@@ -2002,7 +2359,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				}
 				return;
 			}
-			const request = reportQuery(sub || 'overview', parts[1], upstreamArgs);
+			const request = reportQuery(sub === 'dashboard' ? 'overview' : sub || 'overview', parts[1], upstreamArgs);
 			const { report, incomplete } = await queryReport(store, ctx, request, new Date());
 			if (incomplete && ctx.hasUI) ctx.ui.notify('部分会话日志无法读取，统计可能不完整', 'warning');
 			await displayReport(renderPlainFallback(report), report);
