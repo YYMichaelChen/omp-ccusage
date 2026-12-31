@@ -1,6 +1,6 @@
 {
 	"name": "omp-ccusage",
-	"version": "0.1.1-dev.24",
+	"version": "0.1.1",
 	"scripts": {
 		"test": "node --test test/*.test.mjs",
 		"typecheck": "tsc --noEmit --strict --skipLibCheck --target es2022 --module esnext --moduleResolution bundler --types node index.ts"

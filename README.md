@@ -49,10 +49,10 @@
 omp plugin install github:YYMichaelChen/omp-ccusage
 ```
 
-安装指定 Release 版本（如 `v0.1.0`）：
+安装[正式版 v0.1.1](https://github.com/YYMichaelChen/omp-ccusage/releases/tag/v0.1.1)：
 
 ```bash
-omp plugin install github:YYMichaelChen/omp-ccusage#v0.1.0
+omp plugin install github:YYMichaelChen/omp-ccusage#v0.1.1
 ```
 
 安装后在 omp 会话中执行 `/reload`（或重新打开会话）即可生效。
