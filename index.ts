@@ -1625,7 +1625,7 @@ function createUsageStore(agentDir: string) {
 		const scope = scanScope(ctx);
 		const root = scope.key;
 		const midnight = startOfLocalDay(now);
-		if (!force && todayCache?.root === root && todayCache.midnight === midnight && now.getTime() - todayCache.scanned < 15_000) {
+		if (!force && todayCache?.root === root && todayCache.midnight === midnight && +now >= todayCache.scanned && +now - todayCache.scanned < 15_000) {
 			return todayCache.data;
 		}
 		const cache = logs;
@@ -1634,7 +1634,7 @@ function createUsageStore(agentDir: string) {
 		return data;
 	}
 
-	return { branchData, readData, readToday, invalidateLogs, resetBranch() { cursor = undefined; } };
+	return { branchData, readData, readToday, invalidateLogs, resetBranch() { cursor = undefined; todayCache = undefined; } };
 }
 
 // All ranges are local-time, half-open. The comparison may require a wider
@@ -3143,7 +3143,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		if (placement === 'off') {
 			generation++;
 			if (ctx.hasUI) ctx.ui.setWidget(WIDGET_KEY, undefined);
-		} else await renderWidget(ctx, true);
+		} else await updateUsage(ctx, true);
 	}
 
 	async function recoverPreferences(ctx: ExtensionContext, action: 'restore' | 'reset' | 'repair') {
@@ -3177,15 +3177,24 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		store.invalidateLogs();
 	}
 
-	async function renderWidget(ctx: ExtensionContext, force = false): Promise<void> {
+	const monitor = createAlertMonitor();
+	async function updateUsage(ctx: ExtensionContext, force = false, checkAlerts = false): Promise<void> {
 		const ticket = ++generation;
-		if (!ctx.hasUI || placement === 'off') return;
+		const show = placement !== 'off';
+		const rules = alerts;
+		const notify = checkAlerts && (rules.requests || rules.turn || rules.daily || rules.cache || rules.upstream);
+		if (!ctx.hasUI || !(show || notify)) return;
 		const now = new Date();
-		const disk = await store.readToday(ctx, now, force);
+		const disk = show || (notify && rules.daily) ? await store.readToday(ctx, now, force) : undefined;
 		if (generation !== ticket) return;
 		const branch = await store.branchData(ctx);
 		if (generation !== ticket) return;
-		const snap = widgetSnapshot(branch, disk, now);
+		const snap = disk && widgetSnapshot(branch, disk, now);
+		if (notify && rules === alerts) {
+			const notices = monitor(rules, branch, snap?.today, now);
+			if (notices.length) ctx.ui.notify('用量提醒 · ' + terminalText(notices.join(' · ')), 'warning');
+		}
+		if (placement === 'off' || !snap) return;
 		ctx.ui.setWidget(WIDGET_KEY, (_ui, theme) => ({
 			render: (width: number) => buildWidgetCard(snap, widgetMode, width, theme),
 		}), { placement });
@@ -3329,7 +3338,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				const ticket = generation;
 				const data = await store.readToday(ctx, new Date(), true);
 				if (generation !== ticket) return;
-				await renderWidget(ctx);
+				await updateUsage(ctx);
 				if (incompleteLogs(data)) ctx.ui.notify('部分会话日志无法读取，统计可能不完整', 'warning');
 				else ctx.ui.notify('用量缓存已刷新');
 				return;
@@ -3370,8 +3379,8 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		},
 	});
 
-	const refresh = async (ctx: ExtensionContext, force = false) => {
-		try { await renderWidget(ctx, force); } catch { /* widget must never break a session event */ }
+	const refresh = async (ctx: ExtensionContext, force = false, checkAlerts = false) => {
+		try { await updateUsage(ctx, force, checkAlerts); } catch { /* usage tracking must never break a session event */ }
 	};
 	const resetBranch = (_e: unknown, ctx: ExtensionContext) => {
 		store.resetBranch();
@@ -3394,20 +3403,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 	pi.on('session_tree', rebuild);
 	pi.on('session_compact', rebuild);
 	pi.on('session_shutdown', invalidateLogs);
-	const monitor = createAlertMonitor();
-	pi.on('turn_end', async (_event, ctx) => {
-		const rules = alerts;
-		if (!ctx.hasUI || !(rules.requests || rules.turn || rules.daily || rules.cache || rules.upstream)) return refresh(ctx);
-		const now = new Date();
-		const ticket = generation;
-		const branch = await store.branchData(ctx);
-		const disk = rules.daily && await store.readToday(ctx, now, true);
-		if (ticket !== generation || alerts !== rules) return;
-		const today = disk ? widgetSnapshot(branch, disk, now).today : undefined;
-		const notices = monitor(rules, branch, today, now);
-		if (notices.length) ctx.ui.notify('用量提醒 · ' + terminalText(notices.join(' · ')), 'warning');
-		return refresh(ctx);
-	});
+	pi.on('turn_end', (_event, ctx) => refresh(ctx, false, true));
 	pi.on('message_end', (e, ctx) => {
 		if (e.message.role === 'assistant' || e.message.role === 'user' || e.message.role === 'toolResult' && e.message.toolName === 'task') return refresh(ctx);
 	});

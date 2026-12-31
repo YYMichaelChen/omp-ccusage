@@ -475,6 +475,50 @@ test('efficiency never infers context or costs and leaves undefined ratios unkno
 	assert.doesNotMatch(f.plain(), /NaN|Infinity/);
 });
 
+test('daily alerts share the card scan window but include pending usage immediately', async t => {
+	const f = fixture(t);
+	t.mock.timers.enable({ apis: ['Date'], now: +new Date(2025, 6, 2, 12) });
+	await f.run('alerts daily 10');
+	const disk = usage('a', 'a', 2);
+	fs.writeFileSync(f.file, lines(disk));
+	f.branch.push(disk);
+	await f.event('session_start');
+	fs.appendFileSync(f.file, lines(usage('other', 'other', 3)));
+	f.notifications.length = 0;
+	f.branch.push(usage('b', 'b', 7));
+	await f.event('turn_end');
+	assert.match(f.widget(), /今日.*\$9\.00/);
+	assert.deepEqual(f.notifications, []);
+	f.branch.push(usage('pending', 'p', 1));
+	await f.event('turn_end');
+	assert.match(f.widget(), /今日.*\$10\.00/);
+	assert.match(f.notifications[0], /今日费用 \$10\.00/);
+	t.mock.timers.tick(15000);
+	await f.event('turn_end');
+	assert.match(f.widget(), /今日.*\$13\.00/);
+	assert.equal(f.notifications.length, 1);
+});
+
+test('hidden daily alerts rescan on session switch, clock rollback and local midnight', async t => {
+	const f = fixture(t);
+	const now = +new Date(2025, 6, 2, 23, 59, 56);
+	t.mock.timers.enable({ apis: ['Date'], now });
+	await f.run('widget off'); await f.run('alerts daily 5'); await f.run('alerts cooldown 1');
+	f.notifications.length = 0;
+	await f.event('turn_end');
+	fs.writeFileSync(f.file, lines(usage('a', 'a', 3)));
+	await f.event('session_switch'); await f.event('turn_end');
+	fs.appendFileSync(f.file, lines(usage('b', 'b', 2)));
+	t.mock.timers.setTime(now - 1000);
+	await f.event('turn_end');
+	assert.match(f.notifications[0], /今日费用 \$5\.00/);
+	t.mock.timers.tick(6000);
+	fs.appendFileSync(f.file, lines(usage('c', 'c', 6)));
+	await f.event('turn_end');
+	assert.match(f.notifications[1], /今日费用 \$6\.00/);
+	assert.equal(f.widget(), undefined);
+});
+
 test('alerts are opt-in, deduplicated per event, coalesced and cooled even when the widget is hidden', async t => {
 	const f = fixture(t);
 	t.mock.timers.enable({ apis: ['Date'], now: +new Date(2026, 0, 31, 23, 50) });
