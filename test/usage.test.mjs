@@ -623,6 +623,27 @@ test('help and long reports remain visible but excluded from subsequent model co
 	}
 });
 
+test('explicit resume retains default and designated stores without scanning the parent or siblings', async t => {
+	const f = fixture(t);
+	const external = path.join(f.home, 'outside', 'current.jsonl');
+	const custom = path.join(f.home, 'custom');
+	fs.mkdirSync(path.dirname(external));
+	fs.mkdirSync(custom);
+	const entry = usage('active', 'external', 2);
+	fs.writeFileSync(f.file, lines(usage('a', 'default', 1)));
+	fs.writeFileSync(external, lines(entry, usage('old', 'on-disk', 4)));
+	fs.writeFileSync(path.join(path.dirname(external), 'ignore.jsonl'), lines(usage('x', 'wrong', 32)));
+	fs.writeFileSync(path.join(custom, 'session.jsonl'), lines(usage('c', 'custom', 8)));
+	f.ctx.sessionManager.getSessionFile = () => external;
+	f.branch.push(entry, usage('p', 'pending', 3));
+	assert.equal((await f.run('today')).summary[0].totals.cost, 10);
+	f.ctx.sessionManager.getSessionStorageDirs = () => [custom, path.dirname(f.file)];
+	await f.event('session_start');
+	assert.match(f.widget(), /今日.*\$18\.00/);
+	assert.equal((await f.run('daily 7')).summary[0].totals.requests, 5);
+	assert.equal((await f.run('session')).summary[0].totals.cost, 5);
+});
+
 test('disk, pending branch and repeated captures count once across every view', async t => {
 	const f = fixture(t);
 	const first = usage('a', 'resp', 2);

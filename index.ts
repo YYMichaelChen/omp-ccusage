@@ -1446,75 +1446,91 @@ function createUsageStore(agentDir: string) {
 		return { ...(extra.rows.length || extra.obs.length ? mergeData(branch, extra, 0) : branch), turn: totals, turns, currentTurnId: activeTurn?.turnId, latest, origin: data.origin, missingChildren: extra.missingChildren };
 	}
 
-	function sessionsRoot(ctx: SessionContext): string {
-		const f = ctx.sessionManager.getSessionFile();
-		if (f) return path.dirname(path.dirname(path.resolve(f)));
-		return path.join(agentDir, 'sessions');
+	const sessionsRoot = path.resolve(agentDir, 'sessions');
+
+	// A file opened by --resume need not belong to any session store.
+	function scanScope(ctx: SessionContext) {
+		const manager = ctx.sessionManager as SessionContext['sessionManager'] & { getSessionStorageDirs?(): readonly string[] };
+		const folders = new Set<string>();
+		for (const dir of manager.getSessionStorageDirs?.() ?? []) {
+			if (dir && path.dirname(path.resolve(dir)) !== sessionsRoot) folders.add(path.resolve(dir));
+		}
+		const active = manager.getSessionFile();
+		const file = active && path.resolve(active);
+		const external = file && path.dirname(path.dirname(file)) !== sessionsRoot && !folders.has(path.dirname(file)) ? file : undefined;
+		return { folders, external, key: JSON.stringify([external, ...folders]) };
 	}
 
-	async function scan(cache: LogCache, root: string, since: number): Promise<SessionData> {
+	async function scan(cache: LogCache, scope: ReturnType<typeof scanScope>, since: number): Promise<SessionData> {
 		const data: SessionData = { rows: [], obs: [] };
 		const seen = new Set<string>();
 		const roots = new Map<string, Origin>();
 		const childTurns = new Map<string, TurnRef | undefined>();
 		const sessions = new Map<string, Origin>();
 		let buffer: Buffer | undefined;
-		let dirs: fs.Dirent[];
-		try { dirs = await fs.promises.readdir(root, { withFileTypes: true }); }
-		catch (error) {
+		const { folders, external } = scope;
+		try {
+			for (const dir of await fs.promises.readdir(sessionsRoot, { withFileTypes: true })) {
+				if (dir.isDirectory()) folders.add(path.join(sessionsRoot, dir.name));
+			}
+		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== 'ENOENT') data.incomplete = true;
-			cache.clear();
-			return data;
 		}
-		for (const dir of dirs) {
-			if (!dir.isDirectory()) continue;
-			const folder = path.join(root, dir.name);
-			let files: fs.Dirent[];
-			try { files = await fs.promises.readdir(folder, { withFileTypes: true }); }
-			catch { data.incomplete = true; continue; }
-			const subdirs = new Set(files.filter(item => item.isDirectory()).map(item => item.name));
-			for (const { name } of files) {
-				if (!name.endsWith('.jsonl')) continue;
-				const file = path.join(folder, name);
-				let hit = cache.get(file);
-				try {
-					const st = await fs.promises.stat(file);
-					if (!st.isFile()) continue;
-					seen.add(file);
-					if (st.mtimeMs < since) {
-						const stem = name.slice(0, -6);
-						if (!subdirs.has(stem) || !await hasRecentChild(path.join(folder, stem), since)) continue;
-					}
-					if (!hit || hit.stat.mtimeMs !== st.mtimeMs || hit.stat.ctimeMs !== st.ctimeMs || hit.stat.size !== st.size || hit.stat.ino !== st.ino) {
-						hit = await updateFile(file, hit, buffer ??= Buffer.allocUnsafe(256 * 1024));
-						cache.set(file, hit);
-					}
-				} catch { data.incomplete = true; continue; }
-				if (hit.origin) {
-					sessions.set(file, hit.origin);
-					sessions.set(hit.origin.session, hit.origin);
+		async function collectFile(file: string, hasChildren: boolean, optional = false) {
+			let hit = cache.get(file);
+			try {
+				const st = await fs.promises.stat(file);
+				if (!st.isFile()) return;
+				seen.add(file);
+				if (st.mtimeMs < since) {
+					if (!hasChildren || !file.endsWith('.jsonl') || !await hasRecentChild(file.slice(0, -6), since)) return;
 				}
-				for (const records of [hit, hit.tail]) {
-					if (records.children && records.origin) for (const [child, ref] of records.children) {
-						roots.set(child, records.origin);
-						childTurns.set(child, ref);
-					}
-					for (const r of records.rows) if (r.ts >= since) data.rows.push(r);
-					for (const o of records.obs) if (o.ts >= since) data.obs.push(o);
+				if (!hit || hit.stat.mtimeMs !== st.mtimeMs || hit.stat.ctimeMs !== st.ctimeMs || hit.stat.size !== st.size || hit.stat.ino !== st.ino) {
+					hit = await updateFile(file, hit, buffer ??= Buffer.allocUnsafe(256 * 1024));
+					cache.set(file, hit);
 				}
+			} catch (error) {
+				if (!optional || (error as NodeJS.ErrnoException).code !== 'ENOENT') data.incomplete = true;
+				return;
+			}
+			if (hit.origin) {
+				sessions.set(file, hit.origin);
+				sessions.set(hit.origin.session, hit.origin);
+			}
+			for (const records of [hit, hit.tail]) {
+				if (records.children && records.origin) for (const [child, ref] of records.children) {
+					roots.set(child, records.origin);
+					childTurns.set(child, ref);
+				}
+				for (const r of records.rows) if (r.ts >= since) data.rows.push(r);
+				for (const o of records.obs) if (o.ts >= since) data.obs.push(o);
 			}
 		}
+		for (const folder of folders) {
+			let files: fs.Dirent[];
+			try { files = await fs.promises.readdir(folder, { withFileTypes: true }); }
+			catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== 'ENOENT') data.incomplete = true;
+				continue;
+			}
+			const subdirs = new Set(files.filter(item => item.isDirectory()).map(item => item.name));
+			for (const { name } of files) {
+				if (name.endsWith('.jsonl')) await collectFile(path.join(folder, name), subdirs.has(name.slice(0, -6)));
+			}
+		}
+		if (external) await collectFile(external, true, true);
 		if (roots.size) await includeChildren(cache, data, new Set(roots.keys()), { seen, roots, childTurns, since });
 		data.lineage = { sessions };
 		for (const file of cache.keys()) if (!seen.has(file)) cache.delete(file);
 		return data;
 	}
 
-	function readData(ctx: SessionContext, since: number, root = sessionsRoot(ctx)): Promise<SessionData> {
+	function readData(ctx: SessionContext, since: number, scope = scanScope(ctx)): Promise<SessionData> {
+		const root = scope.key;
 		if (pending?.root === root && pending.since <= since) return pending.promise;
 		// Serialize different windows so only one scan mutates file offsets at a time.
 		const cache = logs;
-		const promise = (pending?.promise ?? Promise.resolve()).then(() => scan(cache, root, since)).finally(() => {
+		const promise = (pending?.promise ?? Promise.resolve()).then(() => scan(cache, scope, since)).finally(() => {
 			if (pending?.promise === promise) pending = undefined;
 		});
 		pending = { root, since, promise };
@@ -1522,13 +1538,14 @@ function createUsageStore(agentDir: string) {
 	}
 
 	async function readToday(ctx: SessionContext, now: Date, force: boolean): Promise<SessionData> {
-		const root = sessionsRoot(ctx);
+		const scope = scanScope(ctx);
+		const root = scope.key;
 		const midnight = startOfLocalDay(now);
 		if (!force && todayCache?.root === root && todayCache.midnight === midnight && now.getTime() - todayCache.scanned < 15_000) {
 			return todayCache.data;
 		}
 		const cache = logs;
-		const data = await readData(ctx, midnight, root);
+		const data = await readData(ctx, midnight, scope);
 		if (cache === logs) todayCache = { root, midnight, scanned: now.getTime(), data };
 		return data;
 	}
