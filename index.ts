@@ -2734,17 +2734,28 @@ function validProvider(name: string): boolean {
 	return !!name && !/[\s\x00-\x1f\x7f-\x9f]/.test(name);
 }
 
-function parseBudgets(value: unknown): Budgets | undefined {
-	if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+function parseBudgets(value: unknown) {
 	const budgets: Budgets = new Map();
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return { budgets, invalid: value !== undefined };
+	let invalid = false;
 	for (const [provider, item] of Object.entries(value)) {
-		if (!validProvider(provider) || !item || typeof item !== 'object' || Array.isArray(item)) return;
-		const { limit, subscription } = item as Budget;
-		if (limit === undefined && subscription === undefined || limit !== undefined && !positive(limit) ||
-			subscription !== undefined && recordedPrice(subscription) === undefined) return;
-		budgets.set(provider, { limit, subscription });
+		if (!validProvider(provider) || !item || typeof item !== 'object' || Array.isArray(item)) {
+			invalid = true;
+			continue;
+		}
+		const budget = item as Budget;
+		if (budget.limit !== undefined && !positive(budget.limit)) {
+			delete budget.limit;
+			invalid = true;
+		}
+		if (budget.subscription !== undefined && recordedPrice(budget.subscription) === undefined) {
+			delete budget.subscription;
+			invalid = true;
+		}
+		if (budget.limit === undefined && budget.subscription === undefined) invalid = true;
+		else budgets.set(provider, budget);
 	}
-	return budgets;
+	return { budgets, invalid };
 }
 
 const budgetOptions = [['set', '服务商 月预算 月订阅支出（美元，- 表示未设置）'], ['remove', '服务商 · 移除该服务商配置']];
@@ -2815,15 +2826,29 @@ function positive(value: unknown): value is number {
 	return typeof value === 'number' && Number.isFinite(value) && value > 0;
 }
 
-function validAlerts(value: unknown): value is AlertRules {
-	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-	const r = value as AlertRules;
-	return (r.requests === undefined || positive(r.requests) && Number.isSafeInteger(r.requests)) &&
-		(r.turn === undefined || positive(r.turn)) && (r.daily === undefined || positive(r.daily)) &&
-		(r.cache === undefined || !!r.cache && positive(r.cache.percent) && r.cache.percent <= 100 &&
-			Number.isSafeInteger(r.cache.consecutive) && r.cache.consecutive >= 2) &&
-		(r.upstream === undefined || typeof r.upstream === 'boolean') &&
-		(r.cooldown === undefined || positive(r.cooldown) && Number.isSafeInteger(r.cooldown));
+function validAlert(rule: string, value: unknown): boolean {
+	switch (rule) {
+		case 'requests': case 'cooldown': return positive(value) && Number.isSafeInteger(value);
+		case 'turn': case 'daily': return positive(value);
+		case 'upstream': return typeof value === 'boolean';
+		case 'cache':
+			return !!value && typeof value === 'object' && 'percent' in value && positive(value.percent) && value.percent <= 100 &&
+				'consecutive' in value && positive(value.consecutive) && Number.isSafeInteger(value.consecutive) && value.consecutive >= 2;
+		default: return true; // Preserve unrelated settings written by newer versions.
+	}
+}
+
+function parseAlerts(value: unknown): { alerts: AlertRules; invalid: boolean } {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return { alerts: {}, invalid: value !== undefined };
+	const alerts = value as AlertRules;
+	let invalid = false;
+	for (const [key, item] of Object.entries(alerts)) {
+		if (!validAlert(key, item)) {
+			delete alerts[key as keyof AlertRules];
+			invalid = true;
+		}
+	}
+	return { alerts, invalid };
 }
 
 const alertOptions = [
@@ -2851,7 +2876,7 @@ function nextAlerts(previous: AlertRules, args: string[]): AlertRules | undefine
 			Object.assign(next, { [rule]: Number(raw) });
 		}
 	}
-	return validAlerts(next) ? next : undefined;
+	return raw === 'off' || validAlert(rule, next[rule as keyof AlertRules]) ? next : undefined;
 }
 
 function alertStatus(r: AlertRules): string {
@@ -2950,10 +2975,9 @@ function parseSettings(text?: string) {
 	else if (raw.placement !== undefined) invalid = true;
 	if (raw.mode === 'compact' || raw.mode === 'standard' || raw.mode === 'detailed') mode = raw.mode;
 	else if (raw.mode !== undefined) invalid = true;
-	const alerts = validAlerts(raw.alerts) ? raw.alerts : undefined;
-	const budgets = raw.budgets === undefined ? new Map<string, Budget>() : parseBudgets(raw.budgets);
-	if ((raw.alerts !== undefined && !alerts) || !budgets) invalid = true;
-	return { invalid, raw, placement, mode, alerts: alerts ?? ({} as AlertRules), budgets: budgets ?? new Map<string, Budget>() };
+	const { alerts, invalid: badAlerts } = parseAlerts(raw.alerts);
+	const { budgets, invalid: badBudgets } = parseBudgets(raw.budgets);
+	return { invalid: invalid || badAlerts || badBudgets, raw, placement, mode, alerts, budgets };
 }
 
 function stageSettings(file: string, text: string): string {

@@ -1120,6 +1120,58 @@ test('unified settings preserve legacy choices, reset only on consent, and resto
 	assert.match(f.plain(), /Cloud · 预算 100/);
 });
 
+test('repair salvages individual rules and amounts, keeps the damaged original and rejects partial backups', async t => {
+	const f = fixture(t);
+	const file = path.join(f.home, 'ccusage.json');
+	const damaged = JSON.stringify({
+		mode: 'compact', placement: 'belowEditor', extra: 'untouched',
+		alerts: { requests: 0, daily: 4, turn: -1, cache: { percent: 80, consecutive: 1 }, upstream: true, cooldown: 60 },
+		budgets: { Alpha: { limit: 30, subscription: -1 }, Beta: { limit: 0, subscription: 0 },
+			Good: { limit: 5, subscription: 2 }, 'bad name': { limit: 1 }, Broken: null, Empty: {} },
+	});
+	fs.writeFileSync(file, damaged);
+	fs.writeFileSync(file + '.bak', '{"mode":"standard"}');
+	f.load(); await f.event('session_start');
+	await f.run('config');
+	assert.match(f.plain(), /下方 · compact[\s\S]*今日费用 \$4.00[\s\S]*上游变化 开启[\s\S]*低命中 关闭[\s\S]*Alpha · 预算 30 · 订阅 —[\s\S]*Beta · 预算 — · 订阅 0/);
+	await f.run('alerts daily 5');
+	assert.match(f.notifications.at(-1), /原设置未改变/);
+	f.ctx.ui.confirm = async () => false;
+	await f.run('config repair');
+	assert.equal(fs.readFileSync(file, 'utf8'), damaged);
+	f.ctx.ui.confirm = async () => true;
+	await f.run('config repair');
+	const repaired = fs.readFileSync(file, 'utf8');
+	assert.deepEqual(JSON.parse(repaired), {
+		mode: 'compact', placement: 'belowEditor', extra: 'untouched', alerts: { daily: 4, upstream: true, cooldown: 60 },
+		budgets: { Alpha: { limit: 30 }, Beta: { subscription: 0 }, Good: { limit: 5, subscription: 2 } },
+	});
+	assert.equal(fs.readFileSync(file + '.bak', 'utf8'), '{"mode":"standard"}');
+	const copy = fs.readdirSync(f.home).find(n => n.startsWith('ccusage.json.damaged-'));
+	assert.equal(fs.readFileSync(path.join(f.home, copy), 'utf8'), damaged);
+	fs.writeFileSync(file + '.bak', damaged);
+	await f.run('config restore');
+	assert.match(f.notifications.at(-1), /没有可用/);
+	assert.equal(fs.readFileSync(file, 'utf8'), repaired);
+	await f.run('config repair');
+	assert.match(f.notifications.at(-1), /无需修复/);
+});
+
+test('repair of invalid containers does not discard a valid cache rule or unrelated provider', async t => {
+	const f = fixture(t);
+	const file = path.join(f.home, 'ccusage.json');
+	f.ctx.ui.confirm = async () => true;
+	const cache = { percent: 75, consecutive: 3 };
+	fs.writeFileSync(file, JSON.stringify({ alerts: { cache, cooldown: 0, requests: 5, upstream: 'no' }, budgets: [] }));
+	await f.run('config repair');
+	assert.deepEqual(JSON.parse(fs.readFileSync(file)).alerts, { cache, requests: 5 });
+	fs.writeFileSync(file, JSON.stringify({ alerts: null, budgets: { Keep: { limit: 6 }, Bad: 'x' } }));
+	await f.run('config repair');
+	const fixed = JSON.parse(fs.readFileSync(file));
+	assert.deepEqual(fixed.alerts, {});
+	assert.deepEqual(fixed.budgets, { Keep: { limit: 6 } });
+});
+
 test('repair preserves usable sections and damaged originals; restore refuses invalid or changed files', async t => {
 	const f = fixture(t);
 	const file = path.join(f.home, 'ccusage.json');
