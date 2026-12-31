@@ -459,6 +459,74 @@ test('invalid alert settings and write failures leave saved rules intact', async
 	assert.equal(f.message().excludeFromContext, true);
 });
 
+test('budgets preserve exact providers, count a pending entry once and keep configured payments separate', async t => {
+	const f = fixture(t);
+	t.mock.timers.enable({ apis: ['Date'], now: +new Date(2024, 1, 1, 12) });
+	const row = (id, provider, cost) => {
+		const r = usage(id, id, cost);
+		r.message.provider = provider;
+		return r;
+	};
+	const a = row('a', 'Cloud', 6);
+	f.branch.push(a, row('b', 'cloud', 2), row('c', 'cloud', undefined), row('d', '', 3));
+	fs.writeFileSync(f.file, lines(a));
+	for (const command of ['budget set Cloud 5 2', 'budget set cloud 8 1', 'budget set unused - 0', 'widget compact', 'alerts requests 9']) await f.run(command);
+	f.load();
+	const d = await f.run('budget');
+	assert.equal(d.summary[0].totals.cost, 11);
+	assert.match(f.plain(), /Cloud · API 等效 \$6.00 · 月末预测 \$348.00\n月预算 \$5.00 · 进度 120.0% · 订阅支出 \$2.00 · 等效价值 3.00×/);
+	assert.match(f.plain(), /cloud · API 等效 ≥\$2.00 · 月末预测 —\n月预算 \$8.00 · 进度 — · 订阅支出 \$1.00 · 等效价值 —/);
+	assert.match(f.plain(), /unused · API 等效 \$0.00.*\n月预算 未设置 · 进度 — · 订阅支出 \$0.00 · 等效价值 —/);
+	assert.match(f.plain(), /未归属服务商 · API 等效 \$3.00/);
+	assert.doesNotMatch(f.plain(), /NaN|Infinity/);
+	assert.equal(f.message().excludeFromContext, true);
+	const p = await panel(f);
+	await p.key('\r');
+	const before = p.text();
+	await p.key('b');
+	assert.match(p.text(), /2024-02 · 月度预算[\s\S]*120.0%/);
+	assert.doesNotMatch(p.text(), /近 7 天/);
+	await p.key('\x1b');
+	assert.equal(p.text(), before);
+	await p.key('\x1b'); await p.key('\x1b'); await p.mounted;
+	assert.equal(f.message(), undefined);
+});
+
+test('month rollover resets usage, retains provider plans and does not forecast at midnight', async t => {
+	const f = fixture(t);
+	t.mock.timers.enable({ apis: ['Date'], now: +new Date(2025, 11, 31, 23, 59, 59) });
+	await f.run('budget set test 30 5');
+	const r = usage('a', 'a', 12);
+	r.message.provider = 'test';
+	f.branch.push(r);
+	await f.run('budget');
+	assert.match(f.plain(), /进度 40.0%/);
+	t.mock.timers.tick(1000);
+	await f.run('budget');
+	assert.match(f.plain(), /2026-01[\s\S]*API 等效 \$0.00 · 月末预测 —[\s\S]*进度 0.0% · 订阅支出 \$5.00/);
+	await f.run('budget remove test');
+	f.load();
+	await f.run('budget');
+	assert.match(f.plain(), /本月暂无用量或配置/);
+});
+
+test('invalid budgets cannot override preferences; incomplete logs suppress extrapolation', async t => {
+	const f = fixture(t);
+	await f.run('budget set x 20 -');
+	for (const arg of ['set x 0 10', 'set x -1 2', 'set x 1 NaN', 'set x - -', 'set x 1', 'remove missing', 'remove x extra']) {
+		await f.run('budget ' + arg);
+		assert.match(f.notifications.at(-1), /用法/);
+	}
+	const sessions = path.join(f.home, 'sessions');
+	fs.renameSync(sessions, sessions + '-saved');
+	fs.writeFileSync(sessions, 'not a directory');
+	const r = usage('a', 'a', 8);
+	r.message.provider = 'x';
+	f.branch.push(r);
+	await f.run('budget');
+	assert.match(f.plain(), /日志不完整[\s\S]*API 等效 \$8.00 · 月末预测 —\n月预算 \$20.00 · 进度 — · 订阅支出 未设置/);
+});
+
 test('help and long reports remain visible but excluded from subsequent model context', async t => {
 	const f = fixture(t);
 	for (const [command, label] of [['help', '用量总览'], ['daily 365', '近365天合计']]) {

@@ -23,6 +23,7 @@ const commands = [
 	['widget', '设置常驻卡片位置和显示模式'],
 	['efficiency', '当前分支效率、上下文与压缩变化'],
 	['alerts', '设置本地用量提醒 · 默认关闭'],
+	['budget', '本月分服务商预算与订阅支出'],
 	['refresh', '丢弃用量缓存并重新统计'],
 	['help', '查看使用帮助'],
 ] as const;
@@ -1724,9 +1725,7 @@ function calendarReport(
 	}
 	if (query.mode === 'month') {
 		const historical = !period.previous;
-		const todayStart = startOfLocalDay(now);
-		const length = new Date(monthStart(month, 1).getTime() - 1).getDate();
-		const elapsed = historical ? length : now.getDate() - 1 + (now.getTime() - todayStart) / (startOfLocalDay(now, 1) - todayStart);
+		const { length, elapsed } = historical ? { length: end.getDate(), elapsed: end.getDate() } : monthProgress(now);
 		const reliable = elapsed > 0 && !totals.unknownCosts && !incomplete;
 		const daily = reliable ? totals.cost / elapsed : undefined;
 		notes.push('日均费用 ' + (daily === undefined ? '—' : fmtCost(daily)) + (historical ? '' : ' · 预计全月 ' + (daily === undefined ? '—' : fmtCost(daily * length))));
@@ -2176,6 +2175,7 @@ const dashboardHelp = [
 	'Tab / Shift+Tab   后一个 / 前一个时间范围', 'C   自定义起止日期（包含首尾两天）',
 	'/   搜索当前列表，Enter 应用，Esc 取消', 'S   切换默认、费用、次数、名称排序',
 	'E   查看本层效率（不受列表搜索影响）',
+	'B   查看本月分服务商预算（独立于所选日期）',
 	'R   重新读取日志；刷新或换日期回到顶层', 'Esc   返回、清除搜索或关闭面板',
 	'费用为 API 等效估算。— 未知，≥ 已知小计。', '趋势从左到右，? 表示该段费用不完整。',
 ];
@@ -2246,7 +2246,7 @@ function dashboardKey(raw: string): string {
 	}
 }
 
-async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof createUsageStore>, invalidateLogs: () => void) {
+async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof createUsageStore>, invalidateLogs: () => void, budgets: Budgets) {
 	await ctx.ui.custom<void>((ui, theme, _keys, done) => {
 		let data: DashboardData | undefined;
 		let level: DrillLevel | undefined;
@@ -2255,7 +2255,7 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 		let page: DashboardPage = '总览';
 		let period: DashboardPeriod = '近 7 天';
 		let custom: TimeRange | undefined;
-		let mode: 'list' | 'search' | 'dates' | 'detail' | 'help' = 'list';
+		let mode: 'list' | 'search' | 'dates' | 'detail' | 'budget' | 'help' = 'list';
 		let sequence = 0, selected = 0, offset = 0, capacity = 1, sort = 0, scroll = 0, maxScroll = 0;
 		let filter = '', input = '', error = '';
 		let items: DashboardItem[] = [], visible: DashboardItem[] = [];
@@ -2324,6 +2324,25 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 			setItems(next.items);
 		}
 
+		async function showBudget() {
+			const ticket = ++sequence;
+			mode = 'budget';
+			detailTitle = '本月预算';
+			details = ['正在读取本月日志…'];
+			scroll = 0;
+			ui.requestRender();
+			try {
+				const report = await budgetReport(store, ctx, budgets);
+				if (ticket !== sequence || mode !== 'budget') return;
+				detailTitle = report.subtitle;
+				details = report.notes;
+			} catch {
+				if (ticket !== sequence || mode !== 'budget') return;
+				details = ['无法读取本月日志 · Esc 返回后重试'];
+			}
+			ui.requestRender();
+		}
+
 		async function load() {
 			const ticket = ++sequence;
 			while (parents.length) back();
@@ -2361,10 +2380,10 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 			const index = dashboardPages.indexOf(page);
 			const tabs = w >= 65 ? dashboardPages.map(p => p === page ? accent('[' + p + ']') : muted(' ' + p + ' ')).join('  ')
 				: accent('‹ ' + page + ' ›') + muted('   ' + (index + 1) + '/8  ·  Tab 时间');
-			const lines = [header, tabs];
+			const lines = mode === 'budget' ? [accent(title) + muted('  /  本月预算')] : [header, tabs];
 			if (!compact) lines.push(rail);
-			if (data.incomplete) lines.push(theme.fg('warning', '部分日志无法读取 · 统计不完整'));
-			if (data.missingChildren) lines.push(theme.fg('warning', '子任务日志缺失 · 仅统计已记录用量'));
+			if (mode !== 'budget' && data.incomplete) lines.push(theme.fg('warning', '部分日志无法读取 · 统计不完整'));
+			if (mode !== 'budget' && data.missingChildren) lines.push(theme.fg('warning', '子任务日志缺失 · 仅统计已记录用量'));
 			if (mode === 'search' || mode === 'dates') {
 				lines.push(accent(mode === 'dates' ? '自定义日期' : '搜索 · ' + (level?.name ?? page)));
 				if (mode === 'dates') lines.push(...wrapPlain('YYYY-MM-DD YYYY-MM-DD  含起止两天', w));
@@ -2373,7 +2392,7 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 				lines.push(muted('Enter 确定   Esc 取消'));
 				return frame(lines);
 			}
-			if (mode === 'detail' || mode === 'help') {
+			if (mode === 'detail' || mode === 'budget' || mode === 'help') {
 				lines.push(accent(mode === 'help' ? '快捷键' : detailTitle));
 				const content = (mode === 'help' ? dashboardHelp : details)
 					.flatMap(s => wrapPlain(s.replace(/[\x00-\x1f\x7f-\x9f]/g, ''), w));
@@ -2414,7 +2433,7 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 				'← 返回  ↑↓ 选择  Enter 查看  D 汇总  / 搜索  S 排序  ? 帮助  Esc 返回',
 				'← 返回  Enter 查看  / 搜索  ? 帮助', '← 返回  ? 帮助',
 			] : [
-				'←→ 页面  ↑↓ 选择  Tab 时间  C 日期  Enter 详情  / 搜索  S 排序  R 刷新  ? 帮助  Esc 退出',
+				'←→ 页面  ↑↓ 选择  Tab 时间  Enter 查看  E 效率  B 预算  / 搜索  S 排序  R 刷新  ? 帮助  Esc 退出',
 				'←→ 页面  Tab 时间  Enter 详情  / 搜索  S 排序  R 刷新  ? 帮助  Esc 退出',
 				'←→ 页面  Tab 时间  Enter 详情  ? 帮助  Esc 退出',
 				'? 帮助  Esc 退出',
@@ -2456,7 +2475,7 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 						const text = raw.startsWith('\x1b[200~') ? raw.slice(6, -6) : raw.startsWith('\x1b') && key === raw ? '' : key === raw || key.length === 1 ? key : '';
 						input = (input + text.replace(/[\x00-\x1f\x7f-\x9f]/g, '')).slice(0, 128);
 					}
-				} else if (mode === 'detail' || mode === 'help') {
+				} else if (mode === 'detail' || mode === 'budget' || mode === 'help') {
 					if (key === 'up') scroll = Math.max(0, scroll - 1);
 					if (key === 'down') scroll = Math.min(maxScroll, scroll + 1);
 				} else if (key.toLowerCase() === 'r') {
@@ -2468,6 +2487,7 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 					if (next === '自定义') { if (!data) return; mode = 'dates'; input = ''; }
 					else { period = next; return load(); }
 				} else if (!data) return;
+				else if (key.toLowerCase() === 'b') return showBudget();
 				else if (level && key === 'left') back();
 				else if (level && key === 'right') openItem(data, false);
 				else if (key === 'left' || key === 'right') {
@@ -2490,6 +2510,84 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 			},
 		};
 	}, { overlay: true, fullscreen: true });
+}
+
+interface Budget {
+	limit?: number;
+	subscription?: number;
+}
+
+type Budgets = Map<string, Budget>;
+
+function validProvider(name: string): boolean {
+	return !!name && !/[\s\x00-\x1f\x7f-\x9f]/.test(name);
+}
+
+function parseBudgets(value: unknown): Budgets | undefined {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+	const budgets: Budgets = new Map();
+	for (const [provider, item] of Object.entries(value)) {
+		if (!validProvider(provider) || !item || typeof item !== 'object' || Array.isArray(item)) return;
+		const { limit, subscription } = item as Budget;
+		if (limit === undefined && subscription === undefined || limit !== undefined && !positive(limit) ||
+			subscription !== undefined && recordedPrice(subscription) === undefined) return;
+		budgets.set(provider, { limit, subscription });
+	}
+	return budgets;
+}
+
+const budgetOptions = [['set', '服务商 月预算 月订阅支出（美元，- 表示未设置）'], ['remove', '服务商 · 移除该服务商配置']];
+
+function updateBudgets(budgets: Budgets, args: string[]): Budgets | undefined {
+	const [action, provider, cap, paid] = args;
+	if (!validProvider(provider)) return;
+	if (action.toLowerCase() === 'remove' && args.length === 2 && budgets.has(provider)) {
+		const next = new Map(budgets);
+		next.delete(provider);
+		return next;
+	}
+	if (action.toLowerCase() !== 'set' || args.length !== 4 || cap === '-' && paid === '-') return;
+	const amount = (raw: string) => raw === '-' ? undefined : /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : NaN;
+	const limit = amount(cap), subscription = amount(paid);
+	if (limit !== undefined && !positive(limit) || subscription !== undefined && recordedPrice(subscription) === undefined) return;
+	return new Map(budgets).set(provider, { limit, subscription });
+}
+
+function monthProgress(now: Date) {
+	const start = startOfLocalDay(now);
+	const elapsed = now.getDate() - 1 + (now.getTime() - start) / (startOfLocalDay(now, 1) - start);
+	const length = new Date(monthStart(now, 1).getTime() - 1).getDate();
+	return { length, elapsed };
+}
+
+async function budgetReport(store: ReturnType<typeof createUsageStore>, ctx: SessionContext, budgets: Budgets): Promise<Analysis> {
+	const now = new Date();
+	const month = monthKey(now);
+	const { since, until } = historyPeriod({ mode: 'month' }, now);
+	const branch = await store.branchData(ctx);
+	const disk = await store.readData(ctx, since);
+	const { rows } = mergeData(branch, disk, since, until);
+	const incomplete = disk.incomplete || disk.missingChildren || branch.missingChildren;
+	const providers = groupTotals(rows, r => r.provider || '');
+	for (const name of budgets.keys()) if (!providers.has(name)) providers.set(name, emptyTotals());
+	const notes: string[] = [];
+	if (incomplete) notes.push('日志不完整 · 只列已记录用量，不计算进度、倍数和预测');
+	const { length, elapsed } = monthProgress(now);
+	for (const [name, total] of providers) {
+		const plan = budgets.get(name);
+		const known = !incomplete && !total.unknownCosts;
+		const progress = known && plan?.limit ? (total.cost / plan.limit * 100).toFixed(1) + '%' : '—';
+		const multiple = known && plan?.subscription ? (total.cost / plan.subscription).toFixed(2) + '×' : '—';
+		const forecast = known && elapsed > 0 ? fmtCost(total.cost / elapsed * length) : '—';
+		const cap = plan?.limit ? fmtCost(plan.limit) : '未设置';
+		const paid = plan?.subscription === undefined ? '未设置' : fmtCost(plan.subscription);
+		notes.push((name || '未归属服务商') + ' · API 等效 ' + totalCost(total) + ' · 月末预测 ' + forecast);
+		notes.push('月预算 ' + cap + ' · 进度 ' + progress + ' · 订阅支出 ' + paid + ' · 等效价值 ' + multiple);
+	}
+	if (!providers.size) notes.push('本月暂无用量或配置');
+	if (!budgets.size) notes.push('配置：/ccusage budget set 服务商 月预算 月订阅支出（美元，- 表示未设置）');
+	notes.push('进度按 API 等效费用计算 · 订阅为手动配置 · 倍数不是节省或剩余额度');
+	return { kind: 'analysis', subtitle: month + ' · 月度预算', summary: [{ label: month, totals: sumRows(rows) }], notes, sections: [] };
 }
 
 interface AlertRules {
@@ -2632,6 +2730,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 	let widgetMode: WidgetMode = 'standard';
 	let preferenceWarning = false;
 	let alerts: AlertRules = {};
+	let budgets: Budgets = new Map();
 	try {
 		const saved = readPreferences(preferences);
 		if (saved.placement === 'aboveEditor' || saved.placement === 'belowEditor' || saved.placement === 'off') placement = saved.placement;
@@ -2639,6 +2738,11 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		if (saved.mode === 'compact' || saved.mode === 'standard' || saved.mode === 'detailed') widgetMode = saved.mode;
 		if (validAlerts(saved.alerts)) alerts = saved.alerts;
 		else if (saved.alerts !== undefined) preferenceWarning = true;
+		if (saved.budgets !== undefined) {
+			const parsed = parseBudgets(saved.budgets);
+			if (parsed) budgets = parsed;
+			else preferenceWarning = true;
+		}
 	} catch { preferenceWarning = true; }
 
 	function savePreferences(patch: Record<string, unknown>): boolean {
@@ -2714,6 +2818,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			let options: readonly (readonly string[])[];
 			if (arg === undefined) options = commands;
 			else if (sub === 'widget') options = widgetOptions;
+			else if (sub === 'budget') options = budgetOptions;
 			else if (sub === 'alerts') options = alertOptions;
 			else if (sub === 'month' || sub === 'monthly') {
 				if (arg) return null;
@@ -2752,6 +2857,19 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				ctx.ui.notify('用量提醒设置已保存');
 				return;
 			}
+			if (sub === 'budget') {
+				if (parts.length === 1) {
+					const report = await budgetReport(store, ctx, budgets);
+					return displayReport(renderPlainFallback(report), report);
+				}
+				// Preserve provider case, just like the log grouping key.
+				const next = updateBudgets(budgets, args.trim().split(/\s+/).slice(1));
+				if (!next) return ctx.ui.notify('用法：/ccusage budget set 服务商 月预算 月订阅支出（- 表示未设置） | remove 已配置的服务商', 'warning');
+				if (!savePreferences({ budgets: Object.fromEntries(next) })) return ctx.ui.notify('无法保存预算，原设置未改变', 'warning');
+				budgets = next;
+				ctx.ui.notify('月度预算设置已保存');
+				return;
+			}
 			const numeric = dayCommands.has(sub) || sub === 'monthly';
 			const upstreamArgs = sub === 'upstream' ? parts.splice(1) : [];
 			if (upstreamArgs.length) {
@@ -2778,7 +2896,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				return;
 			}
 			if (sub === 'dashboard' && ctx.hasUI && typeof ctx.ui.custom === 'function') {
-				return openDashboard(ctx, store, invalidateLogs);
+				return openDashboard(ctx, store, invalidateLogs, budgets);
 			}
 			if (sub === 'refresh') {
 				invalidateLogs();
@@ -2795,6 +2913,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 					'/ccusage  用量总览 · 近 30 天',
 					...commands.map(([name, description]) => '  ' + name + (dayCommands.has(name) || name === 'upstream' || name === 'monthly' ? ' [N]' : name === 'month' ? ' [YYYY-MM]' : '') + '  ' + description),
 					'  up [today|session] [mismatch|missing] [N] · 不一致 / 未返回',
+					'  budget set 服务商 月预算 月订阅支出 | remove 服务商（美元，- 表示未设置）',
 					'  alerts requests N | turn USD | daily USD | cache 百分数 连续次数 | upstream on | cooldown 秒 | off',
 					'/ccusage widget <选项>  当前：' + widgetMode + ' · ' + placement,
 					...widgetOptions.map(([name, description]) => '  ' + name + '  ' + description),
