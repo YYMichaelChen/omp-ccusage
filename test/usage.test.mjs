@@ -244,6 +244,59 @@ test('truncate, larger rewrite, replacement and deletion evict stale usage', asy
 	assert.equal((await f.run()).summary[0].totals.requests, 0);
 });
 
+test('a larger rewrite that preserves the old tail invalidates the changed file header', async t => {
+	const f = fixture(t);
+	const footer = usage('b', 'b', 2);
+	footer.message.content = 'x'.repeat(5000);
+	fs.writeFileSync(f.file, lines(usage('a', 'a', 1), footer));
+	assert.equal((await f.run('today')).summary[0].totals.cost, 3);
+	fs.writeFileSync(f.file, lines(usage('a', 'a', 9), footer, usage('c', 'c', 4)));
+	assert.equal((await f.run('today')).summary[0].totals.cost, 15);
+});
+
+test('a first record larger than one read buffer still protects the file prefix', async t => {
+	const f = fixture(t);
+	const large = usage('large', 'first', 1);
+	large.message.content = '大'.repeat(100000);
+	fs.writeFileSync(f.file, lines(large));
+	assert.equal((await f.run('today')).summary[0].totals.cost, 1);
+	large.message.usage.cost = 9;
+	fs.writeFileSync(f.file, lines(large, usage('extra', 'last', 2)));
+	assert.equal((await f.run('today')).summary[0].totals.cost, 11);
+});
+
+test('manual refresh and compaction rebuild unchanged sample regions without changing preferences', async t => {
+	const f = fixture(t);
+	const first = usage('first', 'first', 1);
+	first.message.content = 'x'.repeat(5000);
+	const last = usage('last', 'last', 2);
+	last.message.content = 'y'.repeat(300);
+	const middle = usage('middle', 'middle', 3);
+	const replace = (cost, ...more) => {
+		middle.message.usage.cost = cost;
+		fs.writeFileSync(f.file, lines(first, middle, last, ...more));
+	};
+	replace(3);
+	await f.event('session_start');
+	assert.match(f.widget(), /今日.*\$6.00/);
+	const extra = usage('d', 'd', 1);
+	replace(8, extra);
+	await f.run('refresh');
+	assert.match(f.widget(), /今日.*\$12.00/);
+	assert.match(f.notifications.at(-1), /已刷新/);
+	assert.equal((await f.run('daily 1')).summary[0].totals.cost, 12);
+	replace(9, extra, usage('e', 'e', 2));
+	await f.event('session_compact');
+	assert.match(f.widget(), /今日.*\$15.00/);
+	await f.run('widget off');
+	replace(4, extra, usage('e', 'e', 2), usage('f', 'f', 1));
+	await f.run('refresh');
+	assert.equal(f.widget(), undefined);
+	assert.equal((await f.run('today')).summary[0].totals.cost, 11);
+	assert.deepEqual(f.complete('ref'), ['refresh']);
+	await f.run('refresh bad');
+	assert.match(f.notifications.at(-1), /参数过多/);
+});
 test('a stale async scan cannot overwrite a branch change or a hidden card', async t => {
 	const f = fixture(t);
 	fs.writeFileSync(f.file, lines(usage('disk', 'r', 1)));

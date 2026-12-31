@@ -20,6 +20,7 @@ const commands = [
 	['sessions', '高消耗会话排名 · 默认近 30 天'],
 	['upstream', '上游统计 · 条数默认 15，上限 200'],
 	['widget', '设置常驻卡片位置和显示模式'],
+	['refresh', '丢弃用量缓存并重新统计'],
 	['help', '查看使用帮助'],
 ];
 const dayCommands = new Set(['daily', 'project', 'sessions', 'provider', 'cache']);
@@ -1126,6 +1127,7 @@ function renderPlainFallback(model: ReportModel): string {
 interface FileCache extends SessionData {
 	stat: fs.Stats;
 	offset: number;
+	head: Buffer;
 	anchor: Buffer;
 	// A valid final record without a newline is visible but not committed yet.
 	tail: SessionData;
@@ -1137,8 +1139,14 @@ async function updateFile(file: string, previous: FileCache | undefined, buffer:
 		const stat = await handle.stat();
 		let base = previous;
 		if (base && (stat.dev !== base.stat.dev || stat.ino !== base.stat.ino || stat.birthtimeMs !== base.stat.birthtimeMs || stat.size <= base.stat.size)) base = undefined;
-		// Rewrites can grow the same file. Verify the boundary before reusing its prefix.
-		if (base && base.anchor.length) {
+		// A growing file may also be a rewrite. Validate the header and last
+		// committed bytes; never treat a pending partial line as committed.
+		if (base && base.offset) {
+			const len = base.head.length;
+			const { bytesRead } = await handle.read(buffer, 0, len, 0);
+			if (bytesRead !== len || !base.head.equals(buffer.subarray(0, len))) base = undefined;
+		}
+		if (base && base.offset > base.head.length) {
 			const len = base.anchor.length;
 			const { bytesRead } = await handle.read(buffer, 0, len, base.offset - len);
 			if (bytesRead !== len || !base.anchor.equals(buffer.subarray(0, len))) base = undefined;
@@ -1146,6 +1154,7 @@ async function updateFile(file: string, previous: FileCache | undefined, buffer:
 		let offset = base?.offset ?? 0;
 		let pos = offset;
 		let anchor = base?.anchor ?? Buffer.alloc(0);
+		let head = base?.head ?? Buffer.alloc(0);
 		const origin = parent ?? base?.origin ?? makeOrigin(file);
 		const added: SessionData = { rows: [], obs: [], origin };
 		const tail: SessionData = { rows: [], obs: [], origin };
@@ -1154,6 +1163,7 @@ async function updateFile(file: string, previous: FileCache | undefined, buffer:
 			const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, stat.size - pos), pos);
 			if (!bytesRead) throw new Error('Session truncated while reading');
 			const chunk = buffer.subarray(0, bytesRead);
+			if (pos < 4096) head = Buffer.concat([head, chunk.subarray(0, 4096 - pos)]);
 			let start = 0;
 			for (let end = chunk.indexOf(10); end !== -1; end = chunk.indexOf(10, start)) {
 				let line: string;
@@ -1173,6 +1183,7 @@ async function updateFile(file: string, previous: FileCache | undefined, buffer:
 			pos += bytesRead;
 		}
 		if (parts.length) parseSessionLine(tail, Buffer.concat(parts).toString('utf8'), file);
+		if (head.length > offset) head = head.subarray(0, offset);
 		// Publish only after the entire read succeeds, never a partial append.
 		const data = base ?? added;
 		if (base) {
@@ -1180,7 +1191,7 @@ async function updateFile(file: string, previous: FileCache | undefined, buffer:
 			for (const o of added.obs) base.obs.push(o);
 		}
 		if (base && added.children) for (const child of added.children) (base.children ??= new Set()).add(child);
-		return { rows: data.rows, obs: data.obs, children: data.children, origin, stat, offset, anchor, tail };
+		return { rows: data.rows, obs: data.obs, children: data.children, origin, stat, offset, head, anchor, tail };
 	} finally {
 		await handle.close();
 	}
@@ -1201,6 +1212,12 @@ async function hasRecentChild(folder: string, since: number): Promise<boolean> {
 	return false;
 }
 
+// Each scan keeps its own cache generation, so an old in-flight read cannot
+// repopulate the cache after a manual refresh or session rewrite.
+class LogCache extends Map<string, FileCache> {
+	readonly childReads = new Map<string, Promise<FileCache | undefined>>();
+}
+
 function isReportModel(v: unknown): v is ReportModel {
 	if (typeof v !== 'object' || v === null || !('kind' in v) || !('subtitle' in v)) return false;
 	const kind = v.kind;
@@ -1216,7 +1233,7 @@ function isReportModel(v: unknown): v is ReportModel {
 }
 
 export default function ccusageMeter(pi: ExtensionAPI) {
-	const cache = new Map<string, FileCache>();
+	let logs = new LogCache();
 	const profile = process.env.OMP_PROFILE;
 	const agentDir = profile && path.basename(profile) === profile && profile !== '..' && profile !== '.'
 		? path.join(os.homedir(), '.omp', 'profiles', profile, 'agent')
@@ -1239,9 +1256,17 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 	let todayCache: { root: string; midnight: number; scanned: number; data: SessionData } | undefined;
 	let pending: { root: string; since: number; promise: Promise<SessionData> } | undefined;
 	let cursor: { file: string; index: number; id: string; data: SessionData; turn?: number; priorChildren?: Set<string>; turns: number; childTurns: Map<string, number> } | undefined;
-	const childReads = new Map<string, Promise<FileCache | undefined>>();
 
-	async function includeChildren(data: SessionData, files: Set<string>, seen?: Set<string>, roots?: Map<string, Origin>, childTurns?: Map<string, number>, since = 0): Promise<void> {
+	function invalidateLogs() {
+		generation++;
+		logs = new LogCache();
+		pending = undefined;
+		todayCache = undefined;
+		cursor = undefined;
+	}
+
+	async function includeChildren(cache: LogCache, data: SessionData, files: Set<string>, seen?: Set<string>, roots?: Map<string, Origin>, childTurns?: Map<string, number>, since = 0): Promise<void> {
+		const { childReads } = cache;
 		for (const file of files) {
 			seen?.add(file);
 			const owner = roots?.get(file) ?? data.origin;
@@ -1303,6 +1328,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		cursor.index = entries.length;
 		cursor.id = entries.at(-1)?.id ?? '';
 		const { data, turn, turns, priorChildren } = cursor;
+		const cache = logs;
 		const childTurns = analyzeTurns ? new Map(cursor.childTurns) : undefined;
 		const latest = data.obs.at(-1);
 		const current = new Set(data.children);
@@ -1310,9 +1336,9 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		const extra: SessionData = { rows: [], obs: [], origin: data.origin };
 		const active = turn === undefined ? [] : data.rows.slice(turn);
 		const branch = mergeData(data, extra, 0);
-		if (current.size) await includeChildren(extra, current, undefined, undefined, childTurns);
+		if (current.size) await includeChildren(cache, extra, current, undefined, undefined, childTurns);
 		const totals = turn === undefined ? sumRows([]) : sumRows(mergeData({ rows: active, obs: [] }, extra, 0).rows);
-		if (priorChildren) await includeChildren(extra, new Set(priorChildren), undefined, undefined, childTurns);
+		if (priorChildren) await includeChildren(cache, extra, new Set(priorChildren), undefined, undefined, childTurns);
 		return { ...(extra.rows.length || extra.obs.length ? mergeData(branch, extra, 0) : branch), turn: totals, turns, latest, origin: data.origin };
 	}
 
@@ -1322,7 +1348,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		return path.join(agentDir, 'sessions');
 	}
 
-	async function scan(root: string, since: number): Promise<SessionData> {
+	async function scan(cache: LogCache, root: string, since: number): Promise<SessionData> {
 		const data: SessionData = { rows: [], obs: [] };
 		const seen = new Set<string>();
 		const roots = new Map<string, Origin>();
@@ -1370,7 +1396,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				}
 			}
 		}
-		if (roots.size) await includeChildren(data, new Set(roots.keys()), seen, roots, undefined, since);
+		if (roots.size) await includeChildren(cache, data, new Set(roots.keys()), seen, roots, undefined, since);
 		data.lineage = { sessions };
 		for (const file of cache.keys()) if (!seen.has(file)) cache.delete(file);
 		return data;
@@ -1379,7 +1405,8 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 	function readData(root: string, since: number): Promise<SessionData> {
 		if (pending?.root === root && pending.since <= since) return pending.promise;
 		// Serialize different windows so only one scan mutates file offsets at a time.
-		const promise = (pending?.promise ?? Promise.resolve()).then(() => scan(root, since)).finally(() => {
+		const cache = logs;
+		const promise = (pending?.promise ?? Promise.resolve()).then(() => scan(cache, root, since)).finally(() => {
 			if (pending?.promise === promise) pending = undefined;
 		});
 		pending = { root, since, promise };
@@ -1791,6 +1818,19 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				ctx.ui.notify(numeric ? '用法：/ccusage ' + sub + ' [正整数]' : '参数过多，请查看 /ccusage help', 'warning');
 				return;
 			}
+			if (sub === 'refresh') {
+				invalidateLogs();
+				const ticket = generation;
+				const root = sessionsRoot(ctx);
+				const midnight = startOfLocalDay(new Date());
+				const data = await readData(root, midnight);
+				if (generation !== ticket) return;
+				todayCache = { root, midnight, scanned: Date.now(), data };
+				await renderWidget(ctx);
+				if (data.incomplete) ctx.ui.notify('部分会话日志无法读取，统计可能不完整', 'warning');
+				else ctx.ui.notify('用量缓存已刷新');
+				return;
+			}
 			if (sub === 'help') {
 				const content = [
 					'/ccusage  用量总览 · 近 30 天',
@@ -1853,10 +1893,15 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		return resetBranch(event, ctx);
 	});
 	pi.on('session_switch', resetBranch);
-	pi.on('session_clear', resetBranch);
-	pi.on('session_branch', resetBranch);
-	pi.on('session_tree', resetBranch);
-	pi.on('session_shutdown', () => { generation++; cursor = undefined; todayCache = undefined; });
+	const rebuild = (_e: unknown, ctx: ExtensionContext) => {
+		invalidateLogs();
+		return refresh(ctx, true);
+	};
+	pi.on('session_clear', rebuild);
+	pi.on('session_branch', rebuild);
+	pi.on('session_tree', rebuild);
+	pi.on('session_compact', rebuild);
+	pi.on('session_shutdown', invalidateLogs);
 	pi.on('turn_end', (_e, ctx) => refresh(ctx));
 	pi.on('message_end', (e, ctx) => {
 		if (e.message.role === 'assistant' || e.message.role === 'user' || e.message.role === 'toolResult' && e.message.toolName === 'task') return refresh(ctx);
