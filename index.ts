@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent';
 
 const WIDGET_KEY = 'ccusage-meter';
@@ -232,7 +233,7 @@ function toObsRow(ts: number, data: unknown): ObsRow | undefined {
 	return {
 		ts,
 		responseId: data.responseId,
-		provider: pick('provider')?.trim().replace(/[\x00-\x1f\x7f]/g, '') || undefined,
+		provider: pick('provider')?.trim() || undefined,
 		...(requested ? { requested } : {}),
 		...(reported ? { reported } : {}),
 		...(source ? { source } : {}),
@@ -276,7 +277,7 @@ function makeOrigin(file: string, cwd?: string, session?: string): Origin {
 }
 
 function projectLabel(key: string): string {
-	return (path.win32.basename(key) || key).replace(/[\x00-\x1f\x7f]/g, '');
+	return terminalText(path.win32.basename(key) || key);
 }
 
 function groupTotals<K>(rows: UsageRow[], key: (row: UsageRow) => K): Map<K, Totals> {
@@ -379,7 +380,7 @@ function collectEntry(data: SessionData, o: unknown, file: string, turn?: TurnRe
 	if (!('input' in u && 'output' in u) && !('tokensMissing' in u && u.tokensMissing === true)) return;
 	const row = toUsageRow(ts, 'model' in m ? m.model : undefined, u, 'responseId' in m ? m.responseId : undefined);
 	if (o.type === 'model_usage') row.auxiliary = true;
-	if ('provider' in m && typeof m.provider === 'string') row.provider = m.provider.trim().replace(/[\x00-\x1f\x7f]/g, '');
+	if ('provider' in m && typeof m.provider === 'string') row.provider = m.provider.trim();
 	row.origin = data.origin;
 	row.transcript = file;
 	row.entryId = entryId;
@@ -504,7 +505,7 @@ function upstreamRate(matched: number, count: number): string {
 }
 
 function upstreamKey(o: ObsRow | UpstreamPair): string {
-	return `${o.requested ?? ''}\u0000${o.reported ?? ''}\u0000${o.reported ? '' : (o.source ?? '')}`;
+	return JSON.stringify([o.requested, o.reported, o.reported ? undefined : o.source]);
 }
 
 function buildUpstreamSummary(obs: LinkedCapture[], rows: UsageRow[]): UpstreamSummary {
@@ -578,7 +579,7 @@ function upstreamReport(data: SessionData, scope: string, filter: string | undef
 			rates.set(pair.requested, t);
 		}
 		const [name, rate] = [...rates].sort(([, a], [, b]) => b.changes / b.comparable - a.changes / a.comparable || b.changes - a.changes)[0];
-		notes.push(`不一致率最高 ${name} · ${upstreamRate(rate.changes, rate.comparable)}（${rate.changes}/${rate.comparable}）`);
+		notes.push(`不一致率最高 ${terminalText(name)} · ${upstreamRate(rate.changes, rate.comparable)}（${rate.changes}/${rate.comparable}）`);
 		const latest = new Date(recent[0].ts);
 		notes.push(`最近变化 ${localDayKey(recent[0].ts)} ${latest.toTimeString().slice(0, 5)} · ${recent[0].project}`);
 	}
@@ -717,7 +718,17 @@ function dailyTotals(rows: UsageRow[], now: Date, days: number): MetricRow[] {
 	return result;
 }
 
-const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+// Strip controls from external text before measuring or adding theme styles.
+// Keep the original identifiers for aggregation, comparisons and drilldown.
+const terminalControls = /[\x00-\x1f\x7f-\x9f\u2028\u2029\p{Bidi_Control}\u200b\ufeff]/gu;
+function terminalText(text: string): string {
+	if (text.search(terminalControls) === -1) return text;
+	// Some runtimes treat a CSI followed by text and a bell as one long escape.
+	const plain = text.replace(ANSI_RE, '');
+	return stripVTControlCharacters(plain).replace(terminalControls, '');
+}
+
+const ANSI_RE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
 
 function cpWidth(cp: number): number {
 	if (cp === 0x200d || cp === 0xfe0f || (cp >= 0x300 && cp <= 0x36f)) return 0;
@@ -782,6 +793,7 @@ function padAnsi(s: string, width: number): string {
 }
 
 function wrapPlain(s: string, width: number): string[] {
+	s = terminalText(s);
 	if (width < 8 || plainWidth(s) <= width) return [truncatePlain(s, width)];
 	// Pack space-separated phrases so ASCII tokens never split mid-word.
 	const lines: string[] = [];
@@ -887,7 +899,7 @@ function renderMetricTable(
 	barField: 'cost' | 'ratio' | null,
 	theme: ThemeLike,
 ): TableLine[] {
-	const labelW = maxCellWidth(rows.map((r) => r.label).concat(labelHeader), 4);
+	const labelW = maxCellWidth(rows.map((r) => terminalText(r.label)).concat(labelHeader), 4);
 	const specs: ColSpec[] = [
 		{ id: 'label', header: labelHeader, w: labelW, min: Math.min(labelW, 10), align: 'left', flex: 0, priority: 0 },
 		{ id: 'req', header: '请求', w: 6, min: maxCellWidth(rows.map((r) => String(r.totals.requests)), 2), align: 'right', flex: 1, priority: 5 },
@@ -911,7 +923,7 @@ function renderMetricTable(
 		const cells = cols.map(({ spec, width }) => {
 			switch (spec.id) {
 				case 'label': {
-					const p = fitPlain(r.label, width);
+					const p = fitPlain(terminalText(r.label), width);
 					return r.today ? theme.style('accent strong', p) : r.highlight ? boldOf(theme, p) : p;
 				}
 				case 'req': return fitPlain(String(r.totals.requests), width, 'right');
@@ -950,7 +962,7 @@ function renderModelTable(models: ModelMetric[], knownCost: number, innerW: numb
 		const share = knownCost > 0 ? m.totals.cost / knownCost : 0;
 		const cells = cols.map(({ spec, width }) => {
 			switch (spec.id) {
-				case 'model': return fitPlain(m.model, width);
+				case 'model': return fitPlain(terminalText(m.model), width);
 				case 'req': return fitPlain(String(m.totals.requests), width, 'right');
 				case 'in': return fitPlain(tokenText(m.totals, 'input'), width, 'right');
 				case 'out': return fitPlain(tokenText(m.totals, 'output'), width, 'right');
@@ -978,7 +990,7 @@ function upstreamStatus(o: { requested?: string; reported?: string; source?: str
 
 function upstreamReportedCell(o: { requested?: string; reported?: string }, width: number, theme: ThemeLike): string {
 	if (!o.reported) return theme.fg('dim', fitPlain('未返回', width));
-	const plain = fitPlain(o.reported, width);
+	const plain = fitPlain(terminalText(o.reported), width);
 	return o.requested && o.reported !== o.requested ? theme.fg('warning', plain) : plain;
 }
 
@@ -999,7 +1011,7 @@ function renderUpstreamPairTable(pairs: UpstreamPair[], innerW: number, theme: T
 	for (const p of pairs) {
 		const o = { requested: p.requested, reported: p.reported, source: p.source };
 		const cells = cols.map(({ spec, width }) => {
-			if (spec.id === 'req') return fitPlain(p.requested ?? '未知', width);
+			if (spec.id === 'req') return fitPlain(terminalText(p.requested ?? '未知'), width);
 			if (spec.id === 'reported') return upstreamReportedCell(o, width, theme);
 			if (spec.id === 'count') return fitPlain(String(p.count), width, 'right');
 			if (spec.id === 'cost') return styleCost(theme, fitPlain(totalCost(p), width, 'right'));
@@ -1031,8 +1043,8 @@ function renderUpstreamRecentTable(recent: UpstreamRecent[], innerW: number, the
 		const timeText = `${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
 		const cells = cols.map(({ spec, width }) => {
 			if (spec.id === 'time') return theme.fg('muted', fitPlain(timeText, width));
-			if (spec.id === 'project') return fitPlain(r.project ?? '—', width);
-			if (spec.id === 'req') return fitPlain(r.requested ?? '未知', width);
+			if (spec.id === 'project') return fitPlain(terminalText(r.project ?? '—'), width);
+			if (spec.id === 'req') return fitPlain(terminalText(r.requested ?? '未知'), width);
 			if (spec.id === 'reported') return upstreamReportedCell(r, width, theme);
 			if (spec.id === 'cost') return styleCost(theme, fitPlain(r.cost !== undefined ? fmtCost(r.cost) : '—', width, 'right'));
 			return padAnsi(upstreamStatus(r, theme), width);
@@ -1217,12 +1229,12 @@ function renderPlainFallback(model: ReportModel): string {
 		lines.push(`上游捕获 ${s.count} 次  覆盖率 ${s.coverage}  有效返回率 ${s.returnRate}  一致率 ${s.rate}`);
 		lines.push(`关联 ${s.covered}/${s.requests}  可比较 ${s.matched + s.mismatch}  不一致 ${s.mismatch}  未返回 ${s.missing}  请求未知 ${s.unidentified}`);
 		lines.push(...model.notes ?? []);
-		for (const p of model.filtered ?? model.upSummary.pairs) lines.push(`${p.requested ?? '未知'} -> ${p.reported ?? '未返回'}  次数 ${p.count}  ${totalCost(p)}`);
+		for (const p of model.filtered ?? model.upSummary.pairs) lines.push(`${terminalText(p.requested ?? '未知')} -> ${terminalText(p.reported ?? '未返回')}  次数 ${p.count}  ${totalCost(p)}`);
 		lines.push('');
-		for (const r of model.recent) lines.push(`${localDayKey(r.ts)} ${new Date(r.ts).toTimeString().slice(0, 5)}  ${r.project ?? '—'}  ${r.requested ?? '未知'} -> ${r.reported ?? '未返回'}  ${r.cost !== undefined ? fmtCost(r.cost) : '—'}`);
+		for (const r of model.recent) lines.push(`${localDayKey(r.ts)} ${new Date(r.ts).toTimeString().slice(0, 5)}  ${terminalText(r.project ?? '—')}  ${terminalText(r.requested ?? '未知')} -> ${terminalText(r.reported ?? '未返回')}  ${r.cost !== undefined ? fmtCost(r.cost) : '—'}`);
 		return lines.join('\n');
 	}
-	const row = (r: MetricRow) => `${r.label}  请求 ${r.totals.requests}  输入 ${tokenText(r.totals, 'input')}  输出 ${tokenText(r.totals, 'output')}  缓存 ${hitRate(r.totals)}  ${totalCost(r.totals)}`;
+	const row = (r: MetricRow) => `${terminalText(r.label)}  请求 ${r.totals.requests}  输入 ${tokenText(r.totals, 'input')}  输出 ${tokenText(r.totals, 'output')}  缓存 ${hitRate(r.totals)}  ${totalCost(r.totals)}`;
 	for (const r of model.summary) lines.push(row(r));
 	if (model.kind === 'analysis') {
 		lines.push(...model.notes);
@@ -1243,11 +1255,11 @@ function renderPlainFallback(model: ReportModel): string {
 		}
 		if ('models' in model && model.models) {
 			lines.push('');
-			for (const m of model.models) lines.push(`${m.model}  请求 ${m.totals.requests}  输入 ${tokenText(m.totals, 'input')}  输出 ${tokenText(m.totals, 'output')}  缓存 ${hitRate(m.totals)}  ${totalCost(m.totals)}`);
+			for (const m of model.models) lines.push(`${terminalText(m.model)}  请求 ${m.totals.requests}  输入 ${tokenText(m.totals, 'input')}  输出 ${tokenText(m.totals, 'output')}  缓存 ${hitRate(m.totals)}  ${totalCost(m.totals)}`);
 		}
 	} else if (model.kind === 'today') {
 		lines.push(...model.notes ?? []);
-		for (const m of model.models) lines.push(`${m.model}  请求 ${m.totals.requests}  ${totalCost(m.totals)}`);
+		for (const m of model.models) lines.push(`${terminalText(m.model)}  请求 ${m.totals.requests}  ${totalCost(m.totals)}`);
 		for (const r of model.buckets) lines.push(row(r));
 	}
 	return lines.join('\n');
@@ -1956,10 +1968,10 @@ function buildWidgetCard(snap: WidgetSnapshot, widgetMode: WidgetMode, width: nu
 	let badgeStyled = '';
 	if (snap.up) {
 		if (snap.up.reported && snap.up.requested && snap.up.reported !== snap.up.requested) {
-			badgePlain = `上游 ${snap.up.requested}→${snap.up.reported}`;
+			badgePlain = `上游 ${terminalText(snap.up.requested)}→${terminalText(snap.up.reported)}`;
 			badgeStyled = theme.fg('warning', badgePlain);
 		} else if (snap.up.reported) {
-			badgePlain = `上游 ${snap.up.reported}`;
+			badgePlain = `上游 ${terminalText(snap.up.reported)}`;
 			badgeStyled = theme.fg(snap.up.requested ? 'success' : 'dim', badgePlain);
 		} else {
 			badgePlain = '上游 未返回';
@@ -2048,7 +2060,7 @@ function rankedSessions(rows: UsageRow[], limit?: number, interactive = false): 
 	for (const row of top) {
 		const origin = origins.get(row.label);
 		if (interactive) row.key = row.label;
-		row.label = origin ? origin.session.replace(/[\x00-\x1f\x7f]/g, '').slice(-10) + ' · ' + projectLabel(origin.project) : '未知';
+		row.label = origin ? terminalText(origin.session).slice(-10) + ' · ' + projectLabel(origin.project) : '未知';
 	}
 	return { top, count: sessions.length };
 }
@@ -2063,7 +2075,7 @@ function rankedProjects(selected: UsageRow[], interactive = false): DashboardMet
 	}
 	for (const p of projects) {
 		const name = projectLabel(p.label);
-		p.label = names.get(name) === 1 ? name : p.label.replace(/[\x00-\x1f\x7f]/g, '');
+		p.label = names.get(name) === 1 ? name : terminalText(p.label);
 	}
 	return projects;
 }
@@ -2157,7 +2169,7 @@ function drillInto(data: DashboardData, page: DashboardPage, level: DrillLevel |
 			return { name: '请求明细', parent, rows, items: requestItems(rows) };
 		}
 		case '服务商': {
-			const rows = source.filter(r => (r.provider || '未知') === parent.label);
+			const rows = source.filter(r => (r.provider || '未知') === parent.key);
 			const items = modelTotals(rows).map(({ model, totals }) => ({ label: model, key: model, totals }));
 			return { name: '服务商模型', parent, rows, items, notes: cacheNotes(rows, parent.totals) };
 		}
@@ -2246,7 +2258,11 @@ function dashboardItems(data: DashboardData, page: DashboardPage): DashboardItem
 		case '总览': case '项目': return rankedProjects(rows, true);
 		case '会话': return rankedSessions(rows, undefined, true).top;
 		case '模型': return modelTotals(rows).map(({ model, totals }) => ({ label: model, totals }));
-		case '服务商': return ranked(rows, r => r.provider || '未知');
+		case '服务商': {
+			const providers: DashboardMetric[] = ranked(rows, r => r.provider || '未知');
+			for (const provider of providers) provider.key = provider.label;
+			return providers;
+		}
 		case '缓存': return ranked(rows, r => (r.provider ? r.provider + ' / ' : '') + r.model);
 		case '上游': return data.upstream.pairs.map(pair => ({ label: (pair.requested || '未知') + ' → ' + (pair.reported || '未返回'), pair }));
 		case '趋势': return data.totals.requests ? data.trend : [];
@@ -2386,7 +2402,7 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 			items = next;
 			peak = 0;
 			for (const item of items) {
-				item.label = item.label.replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+				item.label = terminalText(item.label);
 				if ('totals' in item) peak = Math.max(peak, item.totals.cost);
 			}
 			updateList();
@@ -2455,7 +2471,7 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 				changePage(page);
 			} catch (e) {
 				if (ticket !== sequence) return;
-				error = '读取失败 · R 重试：' + (e instanceof Error ? e.message : String(e));
+				error = '读取失败 · R 重试：' + terminalText(e instanceof Error ? e.message : String(e));
 			}
 			ui.requestRender();
 		}
@@ -2492,7 +2508,7 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 			if (mode === 'detail' || mode === 'budget' || mode === 'help') {
 				lines.push(accent(mode === 'help' ? '快捷键' : detailTitle));
 				const content = (mode === 'help' ? dashboardHelp : details)
-					.flatMap(s => wrapPlain(s.replace(/[\x00-\x1f\x7f-\x9f]/g, ''), w));
+					.flatMap(s => wrapPlain(s, w));
 				const room = Math.max(1, height - lines.length - 2);
 				maxScroll = Math.max(0, content.length - room);
 				scroll = Math.min(scroll, maxScroll);
@@ -2570,7 +2586,7 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 					} else if (key === 'backspace') input = Array.from(input).slice(0, -1).join('');
 					else {
 						const text = raw.startsWith('\x1b[200~') ? raw.slice(6, -6) : raw.startsWith('\x1b') && key === raw ? '' : key === raw || key.length === 1 ? key : '';
-						input = (input + text.replace(/[\x00-\x1f\x7f-\x9f]/g, '')).slice(0, 128);
+						input = (input + terminalText(text)).slice(0, 128);
 					}
 				} else if (mode === 'detail' || mode === 'budget' || mode === 'help') {
 					if (key === 'up') scroll = Math.max(0, scroll - 1);
@@ -2672,7 +2688,7 @@ function exportDocument(data: DashboardData) {
 	}
 	const cache = new Map<string, UsageRow[]>();
 	for (const row of rows) {
-		const key = (row.provider ?? '') + '\0' + row.model;
+		const key = JSON.stringify([row.provider ?? '', row.model]);
 		const group = cache.get(key);
 		if (group) group.push(row);
 		else cache.set(key, [row]);
@@ -2718,7 +2734,7 @@ async function exportUsage(ctx: ExtensionContext, store: ReturnType<typeof creat
 	const dates = localDayKey(range.since) + '_' + localDayKey(range.until - 1);
 	const folder = path.resolve(agentDir, 'exports');
 	const file = path.join(folder, 'ccusage-' + dates + '-' + now.getTime() + '.' + format);
-	if (!await ctx.ui.confirm('导出 ' + format.toUpperCase() + ' · ' + dates.replace('_', ' 至 '), file, { initialIndex: 1 })) return;
+	if (!await ctx.ui.confirm('导出 ' + format.toUpperCase() + ' · ' + dates.replace('_', ' 至 '), terminalText(file), { initialIndex: 1 })) return;
 	try {
 		const data = await rangeSnapshot(store, ctx, range);
 		const doc = exportDocument(data);
@@ -2731,11 +2747,11 @@ async function exportUsage(ctx: ExtensionContext, store: ReturnType<typeof creat
 			await fs.promises.unlink(file);
 			throw error;
 		}
-		ctx.ui.notify((doc.meta.incomplete ? '日志不完整，仅导出已记录用量：' : '已导出：') + file, doc.meta.incomplete ? 'warning' : 'info');
+		ctx.ui.notify((doc.meta.incomplete ? '日志不完整，仅导出已记录用量：' : '已导出：') + terminalText(file), doc.meta.incomplete ? 'warning' : 'info');
 	} catch (error) {
 		const { code, syscall } = error as NodeJS.ErrnoException;
 		const reason = code === 'EEXIST' && syscall === 'open' ? '文件已存在，未覆盖：' : '导出失败，请检查目录和写入权限：';
-		ctx.ui.notify(reason + file, 'warning');
+		ctx.ui.notify(reason + terminalText(file), 'warning');
 	}
 }
 
@@ -2820,7 +2836,7 @@ async function budgetReport(store: ReturnType<typeof createUsageStore>, ctx: Ses
 		const forecast = known && elapsed > 0 ? fmtCost(total.cost / elapsed * length) : '—';
 		const cap = plan?.limit ? fmtCost(plan.limit) : '未设置';
 		const paid = plan?.subscription === undefined ? '未设置' : fmtCost(plan.subscription);
-		notes.push((name || '未归属服务商') + ' · API 等效 ' + totalCost(total) + ' · 月末预测 ' + forecast);
+		notes.push((terminalText(name) || '未归属服务商') + ' · API 等效 ' + totalCost(total) + ' · 月末预测 ' + forecast);
 		notes.push('月预算 ' + cap + ' · 进度 ' + progress + ' · 订阅支出 ' + paid + ' · 等效价值 ' + multiple);
 	}
 	if (!providers.size) notes.push('本月暂无用量或配置');
@@ -3012,7 +3028,7 @@ function configSummary(placement: Placement, mode: WidgetMode, alerts: AlertRule
 	const where = placement === 'off' ? '隐藏' : placement === 'aboveEditor' ? '输入框上方' : '输入框下方';
 	const lines = ['用量偏好 · /ccusage config', '卡片：' + where + ' · ' + mode, alertStatus(alerts), '月度预算与订阅（美元）'];
 	if (!budgets.size) lines.push('未配置服务商');
-	for (const [name, item] of budgets) lines.push(name + ' · 预算 ' + (item.limit ?? '—') + ' · 订阅 ' + (item.subscription ?? '—'));
+	for (const [name, item] of budgets) lines.push(terminalText(name) + ' · 预算 ' + (item.limit ?? '—') + ' · 订阅 ' + (item.subscription ?? '—'));
 	lines.push('修改：config widget <选项> · config alerts <规则> · config budget set <服务商> <预算> <订阅>',
 		'恢复：config restore 还原备份 · config repair 修复损坏项 · config reset 重置全部');
 	return lines.join('\n');
@@ -3055,7 +3071,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			try { fs.renameSync(previous, preferences); }
 			catch {
 				// The new file is live. Never delete the only copy of its predecessor.
-				ctx.ui.notify('新设置已生效，但备份更新和回滚均失败。原设置保留在：' + previous, 'warning');
+				ctx.ui.notify('新设置已生效，但备份更新和回滚均失败。原设置保留在：' + terminalText(previous), 'warning');
 				return;
 			}
 			throw error;
@@ -3074,7 +3090,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			fs.mkdirSync(lock, { mode: 0o700 });
 		} catch (error) {
 			ctx.ui.notify((error as NodeJS.ErrnoException).code === 'EEXIST'
-				? '配置正在写入或存在残留锁，原设置未改变，请重试：' + lock
+				? '配置正在写入或存在残留锁，原设置未改变，请重试：' + terminalText(lock)
 				: '无法锁定配置，原设置未改变', 'warning');
 			return false;
 		}
@@ -3082,7 +3098,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		catch { failure = '保存失败，原设置未改变'; }
 		finally {
 			try { fs.rmdirSync(lock); }
-			catch { ctx.ui.notify('配置锁未能释放：' + lock, 'warning'); }
+			catch { ctx.ui.notify('配置锁未能释放：' + terminalText(lock), 'warning'); }
 		}
 		if (failure) ctx.ui.notify(failure, 'warning');
 		return !failure;
@@ -3142,7 +3158,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		const next = action === 'repair' ? current : parseSettings(source);
 		if (action === 'restore' && (source === undefined || next.invalid)) return ctx.ui.notify('没有可用的配置备份，原设置未改变', 'warning');
 		const title = action === 'restore' ? '还原上一份有效配置' : action === 'repair' ? '保留可用项，损坏项恢复默认值' : '恢复默认卡片并清空全部提醒与预算';
-		const message = preferences + (current.invalid ? '\n原损坏文件将另存到同目录。' : '');
+		const message = terminalText(preferences) + (current.invalid ? '\n原损坏文件将另存到同目录。' : '');
 		if (!await ctx.ui.confirm(title, message, { initialIndex: 1 })) return;
 		if (!withSettingsLock(ctx, () => {
 			if (readSettingsText(preferences) !== prior || action === 'restore' && readSettingsText(backup) !== source) {
@@ -3181,7 +3197,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			if (isReportModel(d)) {
 				return renderCard(d, width, theme);
 			}
-			return String(msg.content ?? '').split('\n').flatMap(line => plainWidth(line) <= width ? [line] : wrapPlain(line, width));
+			return String(msg.content ?? '').split('\n').flatMap(line => wrapPlain(line, width));
 		},
 	}));
 
@@ -3389,7 +3405,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		if (ticket !== generation || alerts !== rules) return;
 		const today = disk ? widgetSnapshot(branch, disk, now).today : undefined;
 		const notices = monitor(rules, branch, today, now);
-		if (notices.length) ctx.ui.notify('用量提醒 · ' + notices.join(' · ').replace(/[\x00-\x1f\x7f-\x9f]/g, ''), 'warning');
+		if (notices.length) ctx.ui.notify('用量提醒 · ' + terminalText(notices.join(' · ')), 'warning');
 		return refresh(ctx);
 	});
 	pi.on('message_end', (e, ctx) => {

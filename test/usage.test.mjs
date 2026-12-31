@@ -325,6 +325,79 @@ test('return restores sorted, filtered and scrolled lists, even with identical p
 	await p.key('\x1b'); await p.key('\x1b'); await p.mounted;
 });
 
+test('terminal reports, alerts and widgets strip external control sequences without removing theme styling', async t => {
+	const f = fixture(t, { ...theme, fg: (key, text) => key === 'warning' ? '\x1b[33m' + text + '\x1b[0m' : text });
+	const decorated = '\x1b[31m远程\x1b[0m\x07\r\n\u202e模型';
+	const call = usage('first', 'r', 4);
+	call.message.model = decorated;
+	call.message.provider = 'cloud\x1b[34m服务\x1b[0m';
+	const capture = upstream('r', decorated);
+	capture.data.requested = '客户\x1b[2K端';
+	f.ctx.sessionManager.getCwd = () => '/work/项\x1b[31m目\x1b[0m';
+	f.ctx.sessionManager.getSessionId = () => '例\x1b[32m子\x1b[0m';
+	f.branch.push(call, capture);
+	await f.event('session_start');
+	const clean = text => {
+		assert.doesNotMatch(text, /\x1b\[(?:31|32|34)m|\x1b\[2K|[\x07\r\u202e]|\[31m/);
+		assert.doesNotMatch(stripVTControlCharacters(text), /[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+	};
+	for (const mode of ['standard', 'compact', 'detailed']) {
+		await f.run('widget ' + mode);
+		clean(f.widget());
+		assert.match(f.widget(), /\x1b\[33m上游 客户端→远程模型\x1b\[0m/);
+	}
+	for (const cmd of ['', 'today', 'model', 'up mismatch', 'provider', 'cache', 'budget', 'sessions', 'project']) {
+		await f.run(cmd);
+		clean(f.plain()); clean(f.text(25)); clean(f.text(102));
+		if (cmd === 'up mismatch') assert.match(f.plain(), /客户端 -> 远程模型/);
+		if (cmd === 'sessions') assert.match(f.plain(), /例子 · 项目/);
+		if (cmd === 'provider') assert.match(f.plain(), /cloud服务 \/ 远程模型/);
+	}
+	await f.run('alerts upstream on');
+	const next = usage('next', 's', 1);
+	next.message.provider = call.message.provider;
+	const change = upstream('s', '改\x1b[31m变\x1b[0m-model\x07');
+	change.data.requested = capture.data.requested;
+	f.branch.push(next, change);
+	await f.event('turn_end');
+	assert.match(f.notifications.at(-1), /上游变化 远程模型 → 改变-model/);
+	clean(f.notifications.at(-1));
+});
+
+test('dashboard uses unmodified provider keys behind cleaned names and sanitizes capture details and paste', async t => {
+	const f = fixture(t);
+	const a = usage('a', 'shared\x07id', 7), b = usage('b', 'shared\x07id', 2);
+	a.message.provider = 'cl\x07oud'; b.message.provider = 'cloud';
+	a.message.model = 'a\x1b[31mlpha\x1b[0m'; b.message.model = 'beta';
+	const capture = upstream(a.message.responseId, 're\u2028ply\x07');
+	capture.data.provider = a.message.provider;
+	capture.data.requested = 'or\x1b[35mig\x1b[0m';
+	capture.data.source = 'so\u009burce';
+	f.branch.push(a, b, capture);
+	assert.equal((await f.run('today')).summary[0].totals.cost, 9);
+	const p = await panel(f);
+	for (let i = 0; i < 4; i++) await p.key('\x1b[C');
+	assert.match(p.text(), /cloud.*\$7\.00[\s\S]*cloud.*\$2\.00/);
+	await p.key('\r');
+	assert.match(p.text(), /alpha.*\$7\.00/);
+	assert.doesNotMatch(p.text(), /beta|\x1b/);
+	await p.key('\x1b'); await p.key('\x1b[B'); await p.key('\r');
+	assert.match(p.text(), /beta.*\$2\.00/);
+	assert.doesNotMatch(p.text(), /alpha/);
+	await p.key('\x1b'); await p.key('\x1b[C'); await p.key('\x1b[C');
+	await p.key('/'); await p.key('\x1b[200~or\x1b[35mig\x1b[0m\x1b[201~');
+	assert.match(p.text(), /› orig/);
+	await p.key('\r');
+	assert.match(p.text(), /orig → reply/);
+	await p.key('d');
+	assert.doesNotMatch(p.text(), /[\x07\x1b\u009b\u2028]/);
+	await p.key('\x1b'); await p.key('\r'); await p.key('\r');
+	assert.match(p.text(), /返回模型 +reply[\s\S]*模型 +alpha[\s\S]*响应 ID +sharedid/);
+	assert.doesNotMatch(p.text(), /[\x07\x1b\u009b\u2028]/);
+	for (let i = 0; i < 4; i++) await p.key('\x1b');
+	await p.mounted;
+});
+
 test('provider models stay scoped; upstream records link only to in-range assistant calls', async t => {
 	const f = fixture(t);
 	const r = usage('a', 'linked', { total: 3, input: 1, cacheRead: 0.5 });
