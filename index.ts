@@ -42,11 +42,13 @@ const widgetOptions = [
 const aliases = new Map([['ui', 'dashboard'], ['今日', 'today'], ['day', 'daily'], ['up', 'upstream'], ['?', 'help']]);
 
 interface UsageFields {
-	input: unknown;
-	output: unknown;
-	cacheRead: unknown;
-	cacheWrite: unknown;
-	cost: unknown;
+	input?: unknown;
+	output?: unknown;
+	cacheRead?: unknown;
+	cacheWrite?: unknown;
+	cost?: unknown;
+	tokensMissing?: unknown;
+	cacheReadMissing?: unknown;
 }
 
 interface UsageRow {
@@ -63,7 +65,10 @@ interface UsageRow {
 	model: string;
 	responseId?: string;
 	entryId?: string;
-	usage: { input: number; output: number; cacheRead: number; cacheWrite: number; cost?: number };
+	usage: {
+		input: number; output: number; cacheRead: number; cacheWrite: number; cost?: number;
+		tokensMissing: boolean; cacheReadMissing: boolean;
+	};
 }
 
 interface ObsRow {
@@ -112,6 +117,8 @@ interface UpstreamSummary {
 
 interface Totals {
 	unknownCosts?: number;
+	unknownTokens?: number;
+	unknownCacheReads?: number;
 	requests: number;
 	input: number;
 	output: number;
@@ -191,7 +198,9 @@ function recordedPrice(value: unknown): number | undefined {
 }
 
 function toUsageRow(ts: number, model: unknown, u: UsageFields, responseId?: unknown): UsageRow {
-	const rawCost = u.cost;
+	const tokensMissing = u.tokensMissing === true;
+	const cacheReadMissing = tokensMissing || u.cacheReadMissing === true;
+	const rawCost = tokensMissing ? undefined : u.cost;
 	const value = rawCost && typeof rawCost === 'object' && 'total' in rawCost ? rawCost.total : rawCost;
 	const cost = typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 	const prices = rawCost && typeof rawCost === 'object' ? rawCost as Record<string, unknown> : undefined;
@@ -201,10 +210,11 @@ function toUsageRow(ts: number, model: unknown, u: UsageFields, responseId?: unk
 		prices: prices ? { input: recordedPrice(prices.input), read: recordedPrice(prices.cacheRead), write: recordedPrice(prices.cacheWrite) } : undefined,
 		...(typeof responseId === 'string' && responseId ? { responseId } : {}),
 		usage: {
-			input: toNum(u.input),
-			output: toNum(u.output),
-			cacheRead: toNum(u.cacheRead),
-			cacheWrite: toNum(u.cacheWrite),
+			tokensMissing, cacheReadMissing,
+			input: tokensMissing ? 0 : toNum(u.input),
+			output: tokensMissing ? 0 : toNum(u.output),
+			cacheRead: cacheReadMissing ? 0 : toNum(u.cacheRead),
+			cacheWrite: tokensMissing ? 0 : toNum(u.cacheWrite),
 			cost,
 		},
 	};
@@ -358,13 +368,9 @@ function collectEntry(data: SessionData, o: unknown, file: string, turn?: TurnRe
 	}
 	if ((role !== 'assistant' && o.type !== 'model_usage') || !('usage' in m)) return;
 	const u = m.usage;
-	if (!u || typeof u !== 'object' || !('input' in u) || !('output' in u)) return;
-	const row = toUsageRow(ts, 'model' in m ? m.model : undefined, {
-		input: u.input, output: u.output,
-		cacheRead: 'cacheRead' in u ? u.cacheRead : 0,
-		cacheWrite: 'cacheWrite' in u ? u.cacheWrite : 0,
-		cost: 'cost' in u ? u.cost : undefined,
-	}, 'responseId' in m ? m.responseId : undefined);
+	if (!u || typeof u !== 'object') return;
+	if (!('input' in u && 'output' in u) && !('tokensMissing' in u && u.tokensMissing === true)) return;
+	const row = toUsageRow(ts, 'model' in m ? m.model : undefined, u, 'responseId' in m ? m.responseId : undefined);
 	if (o.type === 'model_usage') row.auxiliary = true;
 	if ('provider' in m && typeof m.provider === 'string') row.provider = m.provider.trim().replace(/[\x00-\x1f\x7f]/g, '');
 	row.origin = data.origin;
@@ -580,6 +586,8 @@ function addUsage(t: Totals, row: UsageRow): void {
 	t.output += u.output;
 	t.cacheRead += u.cacheRead;
 	t.cacheWrite += u.cacheWrite;
+	if (u.tokensMissing) t.unknownTokens = (t.unknownTokens ?? 0) + count;
+	if (u.cacheReadMissing) t.unknownCacheReads = (t.unknownCacheReads ?? 0) + count;
 	if (u.cost === undefined) t.unknownCosts = (t.unknownCosts ?? 0) + count;
 	else t.cost += u.cost;
 }
@@ -595,13 +603,21 @@ function sumRows(rows: UsageRow[]): Totals {
 }
 
 function cacheRatio(t: Totals): number | null {
-	const denom = t.input + t.cacheRead + t.cacheWrite;
+	if (t.unknownCacheReads) return null;
+	const denom = totalInput(t);
 	return denom > 0 ? t.cacheRead / denom : null;
 }
 
 function hitRate(t: Totals): string {
 	const r = cacheRatio(t);
 	return r === null ? '—' : (r * 100).toFixed(1) + '%';
+}
+
+function tokenText(t: Totals, field: 'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'totalInput', exact = false): string {
+	const missing = field === 'cacheRead' || field === 'totalInput' ? t.unknownCacheReads : t.unknownTokens;
+	if (missing && missing === t.requests) return '—';
+	const n = field === 'totalInput' ? totalInput(t) : t[field];
+	return (missing ? '≥' : '') + (exact ? String(n) : fmtTokens(n));
 }
 
 function fmtTokens(n: number): string {
@@ -645,6 +661,8 @@ function cacheCosts(rows: UsageRow[]) {
 	let write: number | undefined = 0;
 	let saved: number | undefined = 0;
 	for (const { usage, prices, requests } of rows) {
+		if (usage.tokensMissing) return { read: undefined, write: undefined, saved: undefined };
+		if (usage.cacheReadMissing) read = saved = undefined;
 		const cached = usage.cacheRead + usage.cacheWrite;
 		if (!cached) continue;
 		const rc = usage.cacheRead ? prices?.read : 0;
@@ -663,7 +681,7 @@ function cacheNotes(rows: UsageRow[], totals: Totals): string[] {
 	const net = saved === undefined ? '预计净节省 —（缺少逐请求单价或费用明细）'
 		: saved < 0 ? '预计额外成本 ' + fmtCost(-saved) : '预计净节省 ' + fmtCost(saved);
 	return [
-		`总输入 ${fmtTokens(totals.input + totals.cacheRead + totals.cacheWrite)} · 非缓存 ${fmtTokens(totals.input)} · 缓存读取 ${fmtTokens(totals.cacheRead)} · 写入 ${fmtTokens(totals.cacheWrite)}`,
+		`总输入 ${tokenText(totals, 'totalInput')} · 非缓存 ${tokenText(totals, 'input')} · 缓存读取 ${tokenText(totals, 'cacheRead')} · 写入 ${tokenText(totals, 'cacheWrite')}`,
 		`读取费用 ${read === undefined ? '—' : fmtCost(read)} · 写入费用 ${write === undefined ? '—' : fmtCost(write)} · ${net}`,
 	];
 }
@@ -866,8 +884,8 @@ function renderMetricTable(
 	const specs: ColSpec[] = [
 		{ id: 'label', header: labelHeader, w: labelW, min: Math.min(labelW, 10), align: 'left', flex: 0, priority: 0 },
 		{ id: 'req', header: '请求', w: 6, min: maxCellWidth(rows.map((r) => String(r.totals.requests)), 2), align: 'right', flex: 1, priority: 5 },
-		{ id: 'in', header: '输入', w: 10, min: maxCellWidth(rows.map((r) => fmtTokens(r.totals.input)), 4), align: 'right', flex: 1, priority: 2 },
-		{ id: 'out', header: '输出', w: 9, min: maxCellWidth(rows.map((r) => fmtTokens(r.totals.output)), 4), align: 'right', flex: 1, priority: 4 },
+		{ id: 'in', header: '输入', w: 10, min: maxCellWidth(rows.map((r) => tokenText(r.totals, 'input')), 4), align: 'right', flex: 1, priority: 2 },
+		{ id: 'out', header: '输出', w: 9, min: maxCellWidth(rows.map((r) => tokenText(r.totals, 'output')), 4), align: 'right', flex: 1, priority: 4 },
 		{ id: 'cache', header: '缓存', w: 8, min: maxCellWidth(rows.map((r) => hitRate(r.totals)), 4), align: 'right', flex: 1, priority: 3 },
 		{ id: 'cost', header: '费用', w: 10, min: maxCellWidth(rows.map((r) => totalCost(r.totals)), 5), align: 'right', flex: 1, priority: 1 },
 	];
@@ -890,8 +908,8 @@ function renderMetricTable(
 					return r.today ? theme.style('accent strong', p) : r.highlight ? boldOf(theme, p) : p;
 				}
 				case 'req': return fitPlain(String(r.totals.requests), width, 'right');
-				case 'in': return fitPlain(fmtTokens(r.totals.input), width, 'right');
-				case 'out': return fitPlain(fmtTokens(r.totals.output), width, 'right');
+				case 'in': return fitPlain(tokenText(r.totals, 'input'), width, 'right');
+				case 'out': return fitPlain(tokenText(r.totals, 'output'), width, 'right');
 				case 'cache': return padLeftAnsi(styleCache(theme, r.totals), width);
 				case 'cost': {
 					const c = fitPlain(totalCost(r.totals), width, 'right');
@@ -909,8 +927,8 @@ function renderModelTable(models: ModelMetric[], knownCost: number, innerW: numb
 	const specs: ColSpec[] = [
 		{ id: 'model', header: '模型', w: 20, min: 14, align: 'left', flex: 3, priority: 0 },
 		{ id: 'req', header: '请求', w: 6, min: maxCellWidth(models.map((m) => String(m.totals.requests)), 2), align: 'right', flex: 1, priority: 5 },
-		{ id: 'in', header: '输入', w: 10, min: maxCellWidth(models.map((m) => fmtTokens(m.totals.input)), 4), align: 'right', flex: 1, priority: 2 },
-		{ id: 'out', header: '输出', w: 9, min: maxCellWidth(models.map((m) => fmtTokens(m.totals.output)), 4), align: 'right', flex: 1, priority: 4 },
+		{ id: 'in', header: '输入', w: 10, min: maxCellWidth(models.map((m) => tokenText(m.totals, 'input')), 4), align: 'right', flex: 1, priority: 2 },
+		{ id: 'out', header: '输出', w: 9, min: maxCellWidth(models.map((m) => tokenText(m.totals, 'output')), 4), align: 'right', flex: 1, priority: 4 },
 		{ id: 'cache', header: '缓存', w: 8, min: maxCellWidth(models.map((m) => hitRate(m.totals)), 4), align: 'right', flex: 1, priority: 3 },
 		{ id: 'cost', header: '费用', w: 10, min: maxCellWidth(models.map((m) => totalCost(m.totals)), 5), align: 'right', flex: 1, priority: 1 },
 		{ id: 'share', header: '占比', w: 16, min: 14, align: 'left', flex: 0, priority: 6 },
@@ -927,8 +945,8 @@ function renderModelTable(models: ModelMetric[], knownCost: number, innerW: numb
 			switch (spec.id) {
 				case 'model': return fitPlain(m.model, width);
 				case 'req': return fitPlain(String(m.totals.requests), width, 'right');
-				case 'in': return fitPlain(fmtTokens(m.totals.input), width, 'right');
-				case 'out': return fitPlain(fmtTokens(m.totals.output), width, 'right');
+				case 'in': return fitPlain(tokenText(m.totals, 'input'), width, 'right');
+				case 'out': return fitPlain(tokenText(m.totals, 'output'), width, 'right');
 				case 'cache': return padLeftAnsi(styleCache(theme, m.totals), width);
 				case 'cost': return styleCost(theme, fitPlain(totalCost(m.totals), width, 'right'));
 				default: return shareCell(share, width, theme);
@@ -1197,7 +1215,7 @@ function renderPlainFallback(model: ReportModel): string {
 		for (const r of model.recent) lines.push(`${localDayKey(r.ts)} ${new Date(r.ts).toTimeString().slice(0, 5)}  ${r.project ?? '—'}  ${r.requested ?? '未知'} -> ${r.reported ?? '未返回'}  ${r.cost !== undefined ? fmtCost(r.cost) : '—'}`);
 		return lines.join('\n');
 	}
-	const row = (r: MetricRow) => `${r.label}  请求 ${r.totals.requests}  输入 ${fmtTokens(r.totals.input)}  输出 ${fmtTokens(r.totals.output)}  缓存 ${hitRate(r.totals)}  ${totalCost(r.totals)}`;
+	const row = (r: MetricRow) => `${r.label}  请求 ${r.totals.requests}  输入 ${tokenText(r.totals, 'input')}  输出 ${tokenText(r.totals, 'output')}  缓存 ${hitRate(r.totals)}  ${totalCost(r.totals)}`;
 	for (const r of model.summary) lines.push(row(r));
 	if (model.kind === 'analysis') {
 		lines.push(...model.notes);
@@ -1218,7 +1236,7 @@ function renderPlainFallback(model: ReportModel): string {
 		}
 		if ('models' in model && model.models) {
 			lines.push('');
-			for (const m of model.models) lines.push(`${m.model}  请求 ${m.totals.requests}  输入 ${fmtTokens(m.totals.input)}  输出 ${fmtTokens(m.totals.output)}  缓存 ${hitRate(m.totals)}  ${totalCost(m.totals)}`);
+			for (const m of model.models) lines.push(`${m.model}  请求 ${m.totals.requests}  输入 ${tokenText(m.totals, 'input')}  输出 ${tokenText(m.totals, 'output')}  缓存 ${hitRate(m.totals)}  ${totalCost(m.totals)}`);
 		}
 	} else if (model.kind === 'today') {
 		lines.push(...model.notes ?? []);
@@ -1671,7 +1689,7 @@ function efficiency(rows: UsageRow[], total: Totals, branchTurns?: number) {
 	const attributed = emptyTotals();
 	let peak = 0;
 	for (const r of rows) {
-		const zero = !totalInput(r.usage) && !r.usage.output && !r.usage.cost;
+		const zero = !r.usage.tokensMissing && !totalInput(r.usage) && !r.usage.output && !r.usage.cost;
 		const kind = zero ? '零用量' : r.child || r.requests !== undefined ? '子任务' : r.auxiliary ? '辅助调用' : '主模型';
 		let group = groups.get(kind);
 		if (!group) groups.set(kind, group = emptyTotals());
@@ -1690,8 +1708,8 @@ function efficiency(rows: UsageRow[], total: Totals, branchTurns?: number) {
 	const notes = [
 		(branchTurns === undefined ? '有记录的轮次 ' : '用户轮次 ') + n + ' · 轮均请求 ' + ratio(attributed.requests, n) + ' · 轮均费用 ' + avg,
 		'单轮最高请求数 ' + (n ? peak : '—') + ' · 未归属请求 ' + (total.requests - attributed.requests),
-		'请求平均输入 ' + ratio(totalInput(total), total.requests) + ' · 输入输出比 ' + ratio(totalInput(total), total.output),
-		'子任务费用占比 ' + share + ' · 缓存写读比 ' + ratio(total.cacheWrite, total.cacheRead),
+		'请求平均输入 ' + (total.unknownCacheReads ? '—' : ratio(totalInput(total), total.requests)) + ' · 输入输出比 ' + (total.unknownCacheReads ? '—' : ratio(totalInput(total), total.output)),
+		'子任务费用占比 ' + share + ' · 缓存写读比 ' + (total.unknownCacheReads ? '—' : ratio(total.cacheWrite, total.cacheRead)),
 		'输入含缓存读写 · 高消耗不等于低效率',
 	];
 	return { notes, groups: Array.from(groups, ([label, totals]) => ({ label, totals })) };
@@ -1716,7 +1734,7 @@ function contextNotes(ctx: ExtensionContext, branch: BranchSnapshot): string[] {
 		}
 	};
 	const usage = (r?: UsageRow) => {
-		if (!r) return '—';
+		if (!r || r.usage.cacheReadMissing) return '—';
 		const input = totalInput(r.usage);
 		return input + ' / ' + (input ? (100 * r.usage.cacheRead / input).toFixed(1) + '%' : '—');
 	};
@@ -1756,7 +1774,7 @@ function sessionReport(branch: BranchSnapshot): Analysis {
 	const peak = perTurn[0];
 	const notes = [
 		`用户轮次 ${n} · 每轮请求 ${n ? (attributed.requests / n).toFixed(1) : '—'} · 每轮费用 ${avg}`,
-		`缓存读取 ${fmtTokens(totals.cacheRead)} · 写入 ${fmtTokens(totals.cacheWrite)}`,
+		`缓存读取 ${tokenText(totals, 'cacheRead')} · 写入 ${tokenText(totals, 'cacheWrite')}`,
 		'单轮峰值 ' + (peak && !attributed.unknownCosts ? peak.label + ' · ' + totalCost(peak.totals) : '—'),
 	];
 	if (totals.requests !== attributed.requests) notes.push('未归入轮次的请求 ' + (totals.requests - attributed.requests));
@@ -1983,8 +2001,8 @@ function buildWidgetCard(snap: WidgetSnapshot, widgetMode: WidgetMode, width: nu
 	// Select whole columns for all rows together. Never clip a currency value to fit a token column.
 	const columns = [
 		...(detailed ? [{ rank: 1, values: metrics.map(([, v]) => v.requests + ' 请求') }] : []),
-		{ rank: 3, values: metrics.map(([, v]) => '↑ ' + fmtTokens(v.input)) },
-		{ rank: 4, values: metrics.map(([, v]) => '↓ ' + fmtTokens(v.output)) },
+		{ rank: 3, values: metrics.map(([, v]) => '↑ ' + tokenText(v, 'input')) },
+		{ rank: 4, values: metrics.map(([, v]) => '↓ ' + tokenText(v, 'output')) },
 		{ rank: 2, values: metrics.map(([, v]) => theme.fg('muted', '缓存 ') + styleCache(theme, v)) },
 		{ rank: 0, values: costs.map(cost => styleCost(theme, cost)) },
 	].map(col => ({ ...col, width: maxCellWidth(col.values, 1) }));
@@ -2260,9 +2278,9 @@ function itemDetails(item: DashboardItem): string[] {
 	}
 	const t = item.totals;
 	return [item.label, '等效费用  ' + totalCost(t), '请求次数  ' + t.requests,
-		'非缓存输入  ' + t.input, '输出  ' + t.output, '缓存命中率  ' + hitRate(t),
-		'缓存读取  ' + t.cacheRead, '缓存写入  ' + t.cacheWrite, '总输入  ' + (t.input + t.cacheRead + t.cacheWrite),
-		'费用未知的请求  ' + (t.unknownCosts ?? 0)];
+		'非缓存输入  ' + tokenText(t, 'input', true), '输出  ' + tokenText(t, 'output', true), '缓存命中率  ' + hitRate(t),
+		'缓存读取  ' + tokenText(t, 'cacheRead', true), '缓存写入  ' + tokenText(t, 'cacheWrite', true), '总输入  ' + tokenText(t, 'totalInput', true),
+		'费用未知的请求  ' + (t.unknownCosts ?? 0), 'Token 未知的请求  ' + (t.unknownTokens ?? 0), '缓存读取未知的请求  ' + (t.unknownCacheReads ?? 0)];
 }
 
 function dashboardTable(items: DashboardItem[], page: DashboardPage, width: number, theme: ThemeLike, selected: number, peak: number, level?: DrillLevel): string[] {
@@ -2292,7 +2310,7 @@ function dashboardTable(items: DashboardItem[], page: DashboardPage, width: numb
 		} else {
 			const t = item.totals;
 			if (count) line += right(String(t.requests), 8);
-			if (tokens) line += right(fmtTokens(t.input), 9) + right(fmtTokens(t.output), 9);
+			if (tokens) line += right(tokenText(t, 'input'), 9) + right(tokenText(t, 'output'), 9);
 			if (cache) line += '  ' + padLeftAnsi(styleCache(theme, t), 8);
 			line += styleCost(theme, right(totalCost(t), costW));
 			if (bar) line += '  ' + (totalCost(t) === '—' ? theme.fg('dim', '—') : barStr(peak ? t.cost / peak : 0, 14, theme));
@@ -2598,8 +2616,11 @@ function exportCost(t: Totals | UpstreamPair) {
 }
 
 function exportMetrics(t: Totals) {
-	return { requests: t.requests, inputTokens: t.input, outputTokens: t.output, cacheReadTokens: t.cacheRead,
-		cacheWriteTokens: t.cacheWrite, hitRate: cacheRatio(t), ...exportCost(t) };
+	return { requests: t.requests, inputTokens: t.unknownTokens ? null : t.input, outputTokens: t.unknownTokens ? null : t.output,
+		cacheReadTokens: t.unknownCacheReads ? null : t.cacheRead, cacheWriteTokens: t.unknownTokens ? null : t.cacheWrite,
+		unknownTokenCount: t.unknownTokens ?? 0, unknownCacheReadCount: t.unknownCacheReads ?? 0,
+		knownInputTokens: t.input, knownOutputTokens: t.output, knownCacheReadTokens: t.cacheRead, knownCacheWriteTokens: t.cacheWrite,
+		hitRate: cacheRatio(t), ...exportCost(t) };
 }
 
 function exportDocument(data: DashboardData) {
@@ -2871,7 +2892,7 @@ function createAlertMonitor() {
 					if (r.child || r.auxiliary) continue;
 					if (r.provider !== current.provider || r.model !== current.model) break;
 					const input = totalInput(r.usage);
-					if (!input || r.usage.cacheRead * 100 >= rules.cache.percent * input) break;
+					if (r.usage.cacheReadMissing || !input || r.usage.cacheRead * 100 >= rules.cache.percent * input) break;
 					count++;
 					start = responseKey(r) || r.entryId || '';
 				}

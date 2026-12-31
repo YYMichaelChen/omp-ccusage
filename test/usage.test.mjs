@@ -748,6 +748,67 @@ test('fork entry IDs are scoped to lineage and an empty rewind copies nothing', 
 	assert.equal((await f.run('daily 1')).summary[0].totals.cost, 12);
 });
 
+test('host tokensMissing is unknown, not free, across projections, UI, and exported subtotals', async t => {
+	const f = fixture(t);
+	const missing = usage('unknown', 'unknown', { total: 0 });
+	missing.message.provider = 'cloud';
+	Object.assign(missing.message.usage, { input: 0, output: 0, cacheRead: 0, tokensMissing: true });
+	f.branch.push(prompt('turn'), missing, upstream('unknown'));
+	await f.run('today');
+	assert.match(f.plain(), /今日合计 +请求 1 +输入 — +输出 — +缓存 — +—/);
+	assert.equal((await f.run('up')).recent[0].cost, undefined);
+	await f.run('efficiency');
+	assert.doesNotMatch(f.plain(), /零用量/);
+	assert.match(f.plain(), /请求平均输入 — · 输入输出比 —/);
+	await f.run('budget set cloud 20 10');
+	await f.run('budget');
+	assert.match(f.plain(), /月末预测 —[\s\S]*进度 —/);
+	const free = usage('free', 'free', 0);
+	free.message.provider = 'cloud';
+	fs.writeFileSync(f.file, lines(missing, free));
+	await f.run('month');
+	assert.match(f.plain(), /输入 ≥10 +输出 ≥3 +缓存 — +≥\$0\.00/);
+	assert.match(f.plain(), /预计全月 —/);
+	await f.event('session_start');
+	assert.match(f.widget(), /今日.*缓存 +—.*≥\$0\.00/);
+	let target;
+	f.ctx.ui.confirm = async (_, file) => { target = file; return true; };
+	await f.run('export json 7');
+	const { records } = JSON.parse(fs.readFileSync(target));
+	const total = records[0];
+	assert.deepEqual([total.inputTokens, total.outputTokens, total.cacheReadTokens, total.hitRate, total.costUsd], [null, null, null, null, null]);
+	assert.deepEqual([total.requests, total.unknownTokenCount, total.knownInputTokens, total.knownCostUsd], [2, 1, 10, 0]);
+	assert.equal(records.find(r => r.section === 'cache').estimatedNetUsd, null);
+	await f.run('export csv 7');
+	const [header, row] = fs.readFileSync(target, 'utf8').split('\r\n').map(s => s.split(','));
+	assert.equal(row[header.indexOf('inputTokens')], '');
+	assert.equal(row[header.indexOf('knownInputTokens')], '10');
+});
+
+test('omitted cache read breaks the alert streak but preserves known charges and output', async t => {
+	const f = fixture(t);
+	await f.run('alerts cache 70 2');
+	f.notifications.length = 0;
+	const add = async (id, cacheReadMissing) => {
+		const r = usage(id, id, { total: 1, input: 1, cacheRead: 0 });
+		Object.assign(r.message.usage, { cacheRead: 0, cacheReadMissing });
+		f.branch.push(r);
+		await f.event('turn_end');
+	};
+	await add('a', false); await add('b', true); await add('c', false);
+	assert.deepEqual(f.notifications, []);
+	await f.run('cache');
+	assert.match(f.plain(), /输出 9 +缓存 — +\$3\.00/);
+	assert.match(f.plain(), /读取费用 — .*预计净节省 —/);
+	await add('d', false);
+	assert.match(f.notifications.at(-1), /连续 2 次/);
+	let target;
+	f.ctx.ui.confirm = async (_, file) => { target = file; return true; };
+	await f.run('export json 1');
+	const { records: [r] } = JSON.parse(fs.readFileSync(target));
+	assert.deepEqual([r.outputTokens, r.unknownCacheReadCount, r.cacheReadTokens, r.hitRate, r.costUsd], [12, 1, null, null, 4]);
+});
+
 test('unknown cost keeps tokens, distinct anonymous requests and real zero prices', async t => {
 	const f = fixture(t);
 	const unknown = usage(undefined, undefined, undefined);
