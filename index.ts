@@ -21,6 +21,7 @@ const commands = [
 	['sessions', '高消耗会话排名 · 默认近 30 天'],
 	['upstream', '上游统计 · 条数默认 15，上限 200'],
 	['widget', '设置常驻卡片位置和显示模式'],
+	['efficiency', '当前分支效率、上下文与压缩变化'],
 	['refresh', '丢弃用量缓存并重新统计'],
 	['help', '查看使用帮助'],
 ] as const;
@@ -1586,6 +1587,86 @@ function comparePeriod(period: ReportPeriod, now: Date, mode: HistoryQuery['mode
 	return { summary, notes };
 }
 
+function totalInput(t: Pick<Totals, 'input' | 'cacheRead' | 'cacheWrite'>): number {
+	return t.input + t.cacheRead + t.cacheWrite;
+}
+
+function efficiency(rows: UsageRow[], total: Totals, branchTurns?: number) {
+	const groups = new Map<string, Totals>();
+	const turns = new Map<string, number>();
+	const attributed = emptyTotals();
+	let peak = 0;
+	for (const r of rows) {
+		const zero = !totalInput(r.usage) && !r.usage.output && !r.usage.cost;
+		const kind = zero ? '零用量' : r.child || r.requests !== undefined ? '子任务' : r.auxiliary ? '辅助调用' : '主模型';
+		let group = groups.get(kind);
+		if (!group) groups.set(kind, group = emptyTotals());
+		addUsage(group, r);
+		if (!r.turn) continue;
+		addUsage(attributed, r);
+		const key = (r.origin?.file ?? '') + '\0' + turnKey(r);
+		const requests = (turns.get(key) ?? 0) + (r.requests ?? 1);
+		turns.set(key, requests);
+		peak = Math.max(peak, requests);
+	}
+	const n = branchTurns ?? turns.size;
+	const ratio = (value: number, base: number) => base > 0 ? (value / base).toFixed(2) : '—';
+	const avg = n && !attributed.unknownCosts ? fmtCost(attributed.cost / n) : '—';
+	const share = total.cost > 0 && !total.unknownCosts ? ((groups.get('子任务')?.cost ?? 0) * 100 / total.cost).toFixed(1) + '%' : '—';
+	const notes = [
+		(branchTurns === undefined ? '有记录的轮次 ' : '用户轮次 ') + n + ' · 轮均请求 ' + ratio(attributed.requests, n) + ' · 轮均费用 ' + avg,
+		'单轮最高请求数 ' + (n ? peak : '—') + ' · 未归属请求 ' + (total.requests - attributed.requests),
+		'请求平均输入 ' + ratio(totalInput(total), total.requests) + ' · 输入输出比 ' + ratio(totalInput(total), total.output),
+		'子任务费用占比 ' + share + ' · 缓存写读比 ' + ratio(total.cacheWrite, total.cacheRead),
+		'输入含缓存读写 · 高消耗不等于低效率',
+	];
+	return { notes, groups: Array.from(groups, ([label, totals]) => ({ label, totals })) };
+}
+
+function contextNotes(ctx: ExtensionContext, branch: BranchSnapshot): string[] {
+	const live = ctx.getContextUsage?.();
+	const valid = live && Number.isFinite(live.tokens) && live.tokens >= 0 && Number.isFinite(live.contextWindow) && live.contextWindow > 0;
+	const notes = ['当前上下文估计 ' + (valid ? `${live.tokens} / ${live.contextWindow}（${(100 * live.tokens / live.contextWindow).toFixed(1)}%）` : '—')];
+	const entries = ctx.sessionManager.getBranch();
+	const nodes: number[] = [];
+	for (let i = 0; i < entries.length; i++) if (entries[i].type === 'compaction') nodes.push(i);
+	notes.push('压缩节点 ' + nodes.length + (nodes.length ? ' · 相邻主请求的总输入 / 命中率（最近 5 次）' : ''));
+	if (!nodes.length) return notes;
+	const main = new Map<string, UsageRow>();
+	for (const r of branch.rows) if (!r.auxiliary && !r.child && r.entryId) main.set(r.entryId, r);
+	const neighbor = (index: number, step: number) => {
+		for (let i = index + step; i >= 0 && i < entries.length; i += step) {
+			const e = entries[i];
+			if (e.type === 'compaction') break;
+			if (e.type === 'message' && e.message.role === 'assistant') return main.get((branch.origin?.file ?? '') + '\0' + e.id);
+		}
+	};
+	const usage = (r?: UsageRow) => {
+		if (!r) return '—';
+		const input = totalInput(r.usage);
+		return input + ' / ' + (input ? (100 * r.usage.cacheRead / input).toFixed(1) + '%' : '—');
+	};
+	const tokens = (n?: number) => n !== undefined && Number.isFinite(n) && n >= 0 ? String(n) : '—';
+	for (const index of nodes.slice(-5)) {
+		const entry = entries[index];
+		if (entry.type !== 'compaction') continue;
+		const prev = neighbor(index, -1), next = neighbor(index, 1);
+		const time = Date.parse(entry.timestamp);
+		notes.push('压缩 ' + (Number.isFinite(time) ? recordTime(time) : '—') + ' · 上下文估计 ' + tokens(entry.tokensBefore) + ' → ' + tokens(entry.tokensAfter));
+		const changed = prev && next && (prev.provider !== next.provider || prev.model !== next.model);
+		notes.push('相邻请求 ' + usage(prev) + ' → ' + usage(next) + (changed ? ' · 模型或服务商不同' : ''));
+	}
+	return notes;
+}
+
+function efficiencyReport(ctx: ExtensionContext, branch: BranchSnapshot): Analysis {
+	const totals = sumRows(branch.rows);
+	const { notes, groups } = efficiency(branch.rows, totals, branch.turns);
+	if (branch.missingChildren) notes.push('子任务日志缺失 · 仅统计已记录用量');
+	return { kind: 'analysis', subtitle: '效率与上下文 · 当前分支', summary: [{ label: '会话', totals }],
+		notes: [...notes, ...contextNotes(ctx, branch)], sections: [{ title: '请求来源', header: '类型', rows: groups }] };
+}
+
 function sessionReport(branch: BranchSnapshot): Analysis {
 	const totals = sumRows(branch.rows);
 	const n = branch.turns;
@@ -2092,6 +2173,7 @@ const dashboardHelp = [
 	'← →   切换页面，保留时间范围', '↑ ↓   选择一行，PgUp / PgDn 翻页', 'Enter   逐级查看或打开明细', 'D   直接查看当前行汇总', '←   下钻时返回上层，保留筛选和位置',
 	'Tab / Shift+Tab   后一个 / 前一个时间范围', 'C   自定义起止日期（包含首尾两天）',
 	'/   搜索当前列表，Enter 应用，Esc 取消', 'S   切换默认、费用、次数、名称排序',
+	'E   查看本层效率（不受列表搜索影响）',
 	'R   重新读取日志；刷新或换日期回到顶层', 'Esc   返回、清除搜索或关闭面板',
 	'费用为 API 等效估算。— 未知，≥ 已知小计。', '趋势从左到右，? 表示该段费用不完整。',
 ];
@@ -2167,6 +2249,7 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 		let data: DashboardData | undefined;
 		let level: DrillLevel | undefined;
 		let details: string[] = [];
+		let detailTitle = '';
 		let page: DashboardPage = '总览';
 		let period: DashboardPeriod = '近 7 天';
 		let custom: TimeRange | undefined;
@@ -2228,6 +2311,7 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 				mode = 'detail';
 				scroll = 0;
 				details = drillDetails(item, level);
+				detailTitle = (level?.name ?? page) + ' · 详情';
 				return;
 			}
 			parents.push(snapshot());
@@ -2288,7 +2372,7 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 				return frame(lines);
 			}
 			if (mode === 'detail' || mode === 'help') {
-				lines.push(accent(mode === 'help' ? '快捷键' : (level?.name ?? page) + ' · 详情'));
+				lines.push(accent(mode === 'help' ? '快捷键' : detailTitle));
 				const content = (mode === 'help' ? dashboardHelp : details)
 					.flatMap(s => wrapPlain(s.replace(/[\x00-\x1f\x7f-\x9f]/g, ''), w));
 				const room = Math.max(1, height - lines.length - 2);
@@ -2390,7 +2474,14 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 				} else if (key === 'up' || key === 'pgup') selected = Math.max(0, selected - (key === 'up' ? 1 : capacity));
 				else if (key === 'down' || key === 'pgdown') selected = Math.max(0, Math.min(visible.length - 1, selected + (key === 'down' ? 1 : capacity)));
 				else if (key === 'enter' || key.toLowerCase() === 'd') openItem(data, key !== 'enter');
-				else if (key === '?') { mode = 'help'; scroll = 0; }
+				else if (key.toLowerCase() === 'e') {
+					const rows = level?.rows ?? data.rows;
+					const stats = efficiency(rows, level ? sumRows(rows) : data.totals);
+					detailTitle = '效率分析 · ' + (level?.parent.label ?? period);
+					details = [...stats.notes, ...stats.groups.map(g => g.label + '  ' + g.totals.requests + ' 请求 · ' + totalCost(g.totals))];
+					mode = 'detail';
+					scroll = 0;
+				} else if (key === '?') { mode = 'help'; scroll = 0; }
 				else if (key === '/') { mode = 'search'; input = filter; }
 				else if (key.toLowerCase() === 's') { sort = (sort + 1) % dashboardSorts.length; updateList(); }
 				ui.requestRender();
@@ -2524,6 +2615,11 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			if (parts.length > (numeric || sub === 'month' || sub === 'widget' ? 2 : 1) ||
 				(numeric && !selected && parts.length === 2 && (!/^[1-9]\d*$/.test(parts[1]) || !Number.isSafeInteger(Number(parts[1]))))) {
 				ctx.ui.notify(numeric ? '用法：/ccusage ' + sub + ' [正整数]' : '参数过多，请查看 /ccusage help', 'warning');
+				return;
+			}
+			if (sub === 'efficiency') {
+				const report = efficiencyReport(ctx, await store.branchData(ctx, true));
+				await displayReport(renderPlainFallback(report), report);
 				return;
 			}
 			if (sub === 'dashboard' && ctx.hasUI && typeof ctx.ui.custom === 'function') {

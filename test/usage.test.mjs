@@ -351,6 +351,41 @@ test('provider models stay scoped; upstream records link only to in-range assist
 	await p.key('\x1b'); await p.key('\x1b'); await p.key('\x1b'); await p.mounted;
 });
 
+test('efficiency separates rollups, auxiliary and zero records and compares real compaction neighbors', async t => {
+	const f = fixture(t);
+	f.ctx.getContextUsage = () => ({ tokens: 1200, contextWindow: 8000, percent: 15 });
+	const after = usage('post', 'post', 1);
+	Object.assign(after.message.usage, { input: 30, cacheRead: 0, cacheWrite: 10 });
+	const task = { type: 'message', id: 'task', timestamp: Date.now(), message: { role: 'toolResult', toolName: 'task', details: {
+		usage: { input: 20, output: 4, cost: 6 }, results: [{ id: 'sync', requests: 3 }],
+	} } };
+	const aux = { type: 'model_usage', id: 'aux', timestamp: Date.now(), usage: { input: 20, output: 10, cost: 1 } };
+	f.branch.push(aux, prompt('u'), usage('pre', 'pre', 2), task, { type: 'compaction', id: 'node', timestamp: new Date().toISOString(),
+		tokensBefore: 7000, tokensAfter: 1100, summary: 'secret-compaction' }, prompt('u2'), after, { ...aux, id: 'empty', usage: { input: 0, output: 0, cost: 0 } });
+	const d = await f.run('efficiency');
+	assert.deepEqual(Object.fromEntries(d.sections[0].rows.map(r => [r.label, r.totals.requests])), { 主模型: 2, 子任务: 3, 辅助调用: 1, 零用量: 1 });
+	assert.match(f.plain(), /轮均请求 3.00 · 轮均费用 \$4.50[\s\S]*单轮最高请求数 4 · 未归属请求 1/);
+	assert.match(f.plain(), /请求平均输入 25.71 · 输入输出比 9.00[\s\S]*子任务费用占比 60.0% · 缓存写读比 0.11/);
+	assert.match(f.plain(), /1200 \/ 8000（15.0%）[\s\S]*7000 → 1100[\s\S]*100 \/ 90.0% → 40 \/ 0.0%/);
+	assert.doesNotMatch(f.plain(), /secret-compaction/);
+	const p = await panel(f);
+	await p.key('e');
+	assert.match(p.text(), /效率分析[\s\S]*单轮最高请求数 4/);
+	await p.key('\x1b'); await p.key('\x1b'); await p.mounted;
+});
+
+test('efficiency never infers context or costs and leaves undefined ratios unknown', async t => {
+	const f = fixture(t);
+	await f.run('efficiency');
+	assert.match(f.plain(), /轮均请求 — · 轮均费用 —[\s\S]*请求平均输入 — · 输入输出比 —/);
+	const r = usage('r', 'r', undefined);
+	Object.assign(r.message.usage, { output: 0, cacheRead: 0 });
+	f.branch.push(prompt('u'), r, { type: 'compaction', id: 'n', tokensBefore: 200 }, { type: 'compaction', id: 'n2' });
+	await f.run('efficiency');
+	assert.match(f.plain(), /轮均费用 —[\s\S]*子任务费用占比 — · 缓存写读比 —[\s\S]*当前上下文估计 —[\s\S]*200 → —[\s\S]*相邻请求 — → —/);
+	assert.doesNotMatch(f.plain(), /NaN|Infinity/);
+});
+
 test('help and long reports remain visible but excluded from subsequent model context', async t => {
 	const f = fixture(t);
 	for (const [command, label] of [['help', '用量总览'], ['daily 365', '近365天合计']]) {
