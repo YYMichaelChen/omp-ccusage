@@ -108,6 +108,47 @@ test('disk, pending branch and repeated captures count once across every view', 
 	assert.equal((await f.run('today')).summary[0].totals.cost, 12);
 });
 
+test('fork copies are billed to the ancestor even when the active copy has a reset cost', async t => {
+	const f = fixture(t);
+	const original = f.file + '.parent.jsonl';
+	const inherited = [usage('a', undefined, 3), usage('b', 'with-id', 5)];
+	fs.writeFileSync(original, lines({ type: 'session', id: 'root' }, ...inherited));
+	f.branch.push(...inherited, usage('c', 'new', 2));
+	fs.writeFileSync(f.file, lines({ type: 'session', id: 'fork', parentSession: original, forkedAt: 'b' }, ...f.branch));
+	for (const mode of ['today', 'session', 'daily 1']) assert.equal((await f.run(mode)).summary[0].totals.cost, 10);
+	await f.event('session_start');
+	assert.match(f.widget(), /今日.*\$10.00/);
+	const copy = structuredClone(f.branch);
+	for (const e of copy) e.message.usage.cost = 0;
+	fs.writeFileSync(f.file + '.copy.jsonl', lines({ type: 'session', id: 'next', parentSession: 'fork', inheritedThroughEntryId: 'c' }, ...copy));
+	const sessions = (await f.run('sessions')).sections[0].rows;
+	assert.deepEqual(sessions.map(r => r.totals.cost), [8, 2]);
+	fs.unlinkSync(original);
+	assert.equal((await f.run('today')).summary[0].totals.cost, 10);
+});
+
+test('an unsaved fork is deduplicated on the first widget render before it reaches disk', async t => {
+	const f = fixture(t);
+	const parent = f.file + '.original.jsonl';
+	const first = usage('a', undefined, 3);
+	fs.writeFileSync(parent, lines(first));
+	f.ctx.sessionManager.getHeader = () => ({ parentSession: parent });
+	f.branch.push(first, usage('b', undefined, 2));
+	await f.event('session_start');
+	assert.match(f.widget(), /会话.*\$5.00[\s\S]*今日.*\$5.00/);
+});
+test('fork entry IDs are scoped to lineage and an empty rewind copies nothing', async t => {
+	const f = fixture(t);
+	const aux = { type: 'model_usage', id: 'same', timestamp: Date.now(), usage: { input: 1, output: 2, cost: 3 } };
+	const write = (name, meta, entry) => fs.writeFileSync(f.file + name + '.jsonl', lines({ type: 'session', id: name, ...meta }, entry));
+	write('root', {}, aux);
+	write('copy', { branchOf: 'root', forkedAt: 'same' }, aux);
+	write('independent', {}, aux);
+	write('rewind', { parentSession: 'root', forkedAt: null }, aux);
+	write('fresh', { parentSession: 'root' }, { ...aux, timestamp: aux.timestamp - 1 });
+	assert.equal((await f.run('daily 1')).summary[0].totals.cost, 12);
+});
+
 test('unknown cost keeps tokens, distinct anonymous requests and real zero prices', async t => {
 	const f = fixture(t);
 	const unknown = usage(undefined, undefined, undefined);

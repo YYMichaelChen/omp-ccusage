@@ -212,8 +212,30 @@ function toObsRow(ts: number, data: unknown): ObsRow | undefined {
 	};
 }
 
-interface Origin { file: string; project: string; session: string }
-interface SessionData { rows: UsageRow[]; obs: ObsRow[]; incomplete?: boolean; children?: Set<string>; origin?: Origin }
+interface Origin {
+	file: string;
+	project: string;
+	session: string;
+	parent?: string;
+	branchOf?: string;
+}
+interface SessionData {
+	rows: UsageRow[];
+	obs: ObsRow[];
+	incomplete?: boolean;
+	children?: Set<string>;
+	origin?: Origin;
+	lineage?: { sessions: Map<string, Origin>; entries?: Map<string, number> };
+}
+
+function readAncestry(origin: Origin, header: { parentSession?: unknown; branchOf?: unknown; forkedAt?: unknown; continuationOf?: unknown }) {
+	if (header.forkedAt === null) return;
+	const parent = header.parentSession ?? header.continuationOf;
+	if (typeof parent === 'string' && parent) {
+		origin.parent = path.isAbsolute(parent) ? path.normalize(parent) : parent;
+	}
+	if (typeof header.branchOf === 'string' && header.branchOf) origin.branchOf = header.branchOf;
+}
 
 function projectKey(cwd: string): string {
 	if (path.win32.isAbsolute(cwd) && !cwd.startsWith('/')) return path.win32.resolve(cwd).toLowerCase();
@@ -256,6 +278,7 @@ function collectEntry(data: SessionData, o: unknown, file: string): void {
 		if (data.origin?.file === file) {
 			if ('cwd' in o && typeof o.cwd === 'string' && o.cwd) data.origin.project = projectKey(o.cwd);
 			if ('id' in o && typeof o.id === 'string' && o.id) data.origin.session = o.id;
+			if ('parentSession' in o || 'branchOf' in o || 'continuationOf' in o) readAncestry(data.origin, o);
 		}
 		return;
 	}
@@ -318,6 +341,33 @@ function parseSessionLine(data: SessionData, line: string, file: string): void {
 	collectEntry(data, entry, file);
 }
 
+// A fork can copy a response-less entry (or reset its cost). Only defer to an
+// actual ancestor row; isolated branches and missing parent files retain their usage.
+function inheritedRow(row: UsageRow, disk: SessionData): boolean {
+	const lineage = disk.lineage;
+	if (!row.origin || !row.entryId || !lineage) return false;
+	const { sessions } = lineage;
+	const origin = sessions.get(row.origin.file) ?? row.origin;
+	if (!origin.parent && !origin.branchOf) return false;
+	if (!lineage.entries) {
+		lineage.entries = new Map();
+		for (const r of disk.rows) if (r.entryId) lineage.entries.set(r.entryId, r.ts);
+	}
+	// Preserve the child transcript suffix, not just its local entry ID.
+	const suffix = row.entryId.slice(origin.file.length - '.jsonl'.length);
+	let current = origin;
+	let copied = false;
+	for (let depth = 0; current.parent || current.branchOf; depth++) {
+		const ancestor = (current.parent && sessions.get(current.parent)) || (current.branchOf && sessions.get(current.branchOf));
+		if (!ancestor) break;
+		if (ancestor === origin || depth >= sessions.size) return false;
+		const key = ancestor.file.slice(0, -'.jsonl'.length) + suffix;
+		if (lineage.entries.get(key) === row.ts) copied = true;
+		current = ancestor;
+	}
+	return copied;
+}
+
 // Branch entries come first: a write to disk may still be pending.
 function mergeData(branch: SessionData, disk: SessionData, since: number, until = Infinity): SessionData {
 	const responses = new Set<string>();
@@ -327,6 +377,7 @@ function mergeData(branch: SessionData, disk: SessionData, since: number, until 
 	for (const source of [branch, disk]) {
 		for (const r of source.rows) {
 			if (r.ts < since || r.ts >= until || (r.responseId && responses.has(r.responseId)) || (r.entryId && entries.has(r.entryId))) continue;
+			if (disk.lineage && inheritedRow(r, disk)) continue;
 			if (r.responseId) responses.add(r.responseId);
 			if (r.entryId) entries.add(r.entryId);
 			rows.push(r);
@@ -1216,6 +1267,8 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		// Entries are immutable. Tree changes invalidate the cursor even if lengths agree.
 		if (!cursor || cursor.file !== source || !cursor.id || entries[cursor.index - 1]?.id !== cursor.id) {
 			const origin = makeOrigin(source, ctx.sessionManager.getCwd?.() || ctx.cwd, ctx.sessionManager.getSessionId?.());
+			const header = ctx.sessionManager.getHeader?.();
+			if (header) readAncestry(origin, header);
 			cursor = { file: source, index: 0, id: '', turns: 0, childTurns: new Map(), data: { rows: [], obs: [], origin } };
 		}
 		for (let i = cursor.index; i < entries.length; i++) {
@@ -1258,6 +1311,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		const data: SessionData = { rows: [], obs: [] };
 		const seen = new Set<string>();
 		const roots = new Map<string, Origin>();
+		const sessions = new Map<string, Origin>();
 		let buffer: Buffer | undefined;
 		let dirs: fs.Dirent[];
 		try { dirs = await fs.promises.readdir(root, { withFileTypes: true }); }
@@ -1286,6 +1340,10 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 						cache.set(file, hit);
 					}
 				} catch { data.incomplete = true; continue; }
+				if (hit.origin) {
+					sessions.set(file, hit.origin);
+					sessions.set(hit.origin.session, hit.origin);
+				}
 				for (const records of [hit, hit.tail]) {
 					if (records.children && records.origin) for (const child of records.children) roots.set(child, records.origin);
 					for (const r of records.rows) if (r.ts >= since) data.rows.push(r);
@@ -1294,6 +1352,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			}
 		}
 		if (roots.size) await includeChildren(data, new Set(roots.keys()), seen, roots);
+		data.lineage = { sessions };
 		for (const file of cache.keys()) if (!seen.has(file)) cache.delete(file);
 		return data;
 	}
