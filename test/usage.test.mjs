@@ -527,6 +527,92 @@ test('invalid budgets cannot override preferences; incomplete logs suppress extr
 	assert.match(f.plain(), /日志不完整[\s\S]*API 等效 \$8.00 · 月末预测 —\n月预算 \$20.00 · 进度 — · 订阅支出 未设置/);
 });
 
+test('local JSON and CSV share aggregate totals, calendar boundaries, safe names and unknown costs', async t => {
+	const f = fixture(t);
+	t.mock.timers.enable({ apis: ['Date'], now: +new Date(2024, 2, 1, 10) });
+	const end = +new Date(2024, 1, 29, 23, 59);
+	const a = usage('a', 'private-response', { total: 3, input: 1, cacheRead: 0.1 }, end);
+	a.message.model = '  =SUM(1,2)"test"\nnext';
+	a.message.provider = '@cloud';
+	a.message.content = 'private-chat';
+	a.message.apiKey = 'private-key';
+	const b = usage('b', 'secret-id', undefined, end);
+	b.message.model = 'C:\\private-path\\model';
+	const header = { type: 'session', id: 'private-session', cwd: '/private-directory/demo' };
+	const capture = { ...upstream('private-response', 'other'), timestamp: end };
+	const tool = { type: 'message', message: { role: 'toolResult', content: 'private-tool', arguments: 'private-arguments' } };
+	fs.writeFileSync(f.file, lines(header, prompt('u'), a, b, tool, capture, usage('march', 'new', 100)));
+	f.ctx.sessionManager.getCwd = () => header.cwd;
+	f.branch.push(a, capture);
+	const report = await f.run('month 2024-02');
+	let target;
+	f.ctx.ui.confirm = async (_title, file) => { target = file; return true; };
+	await f.run('export json 2024-02');
+	assert.equal(f.message(), undefined);
+	const raw = fs.readFileSync(target, 'utf8');
+	const { meta, records } = JSON.parse(raw);
+	assert.equal(meta.startLocal, '2024-02-01');
+	assert.equal(meta.endLocal, '2024-02-29');
+	assert.equal(meta.untilExclusiveMs, +new Date(2024, 2, 1));
+	const group = section => records.filter(r => r.section === section);
+	const total = group('total')[0];
+	assert.equal(total.knownCostUsd, report.summary[0].totals.cost);
+	assert.equal(total.costUsd, null);
+	assert.equal(total.unknownCostCount, 1);
+	assert.equal(total.hitRate, 0.9);
+	for (const section of ['daily', 'project', 'session', 'model', 'provider', 'cache']) {
+		for (const field of ['requests', 'inputTokens', 'outputTokens', 'knownCostUsd', 'unknownCostCount']) {
+			assert.equal(group(section).reduce((sum, r) => sum + r[field], 0), total[field], section + ' ' + field);
+		}
+	}
+	assert.equal(group('daily').length, 29);
+	assert.equal(group('upstream')[0].captures, 1);
+	assert.equal(group('upstream')[0].costUsd, 3);
+	assert.equal(group('session')[0].project, group('project')[0].project);
+	assert.equal(group('model')[0].model, a.message.model);
+	await f.run('export csv 2024-02');
+	const csv = fs.readFileSync(target, 'utf8');
+	assert.ok(csv.includes('"\'  =SUM(1,2)""test""\nnext"'));
+	assert.ok(csv.includes('"\'@cloud"'));
+	assert.doesNotMatch(raw + csv, /private-|secret-id/);
+	await f.run('export json 1');
+	const day = JSON.parse(fs.readFileSync(target, 'utf8'));
+	assert.equal(day.records[0].costUsd, 100);
+	assert.equal(day.meta.startLocal, '2024-03-01');
+});
+
+test('export requires a valid range and confirmation and never replaces a concurrent file', async t => {
+	const f = fixture(t);
+	let calls = 0, target;
+	f.ctx.ui.confirm = async (_title, file) => { calls++; target = file; return false; };
+	for (const arg of ['xml', 'csv 0', 'json 366', 'json 2024-13', 'csv 9999-12', 'json 7 extra']) {
+		await f.run('export ' + arg);
+		assert.match(f.notifications.at(-1), /用法/);
+	}
+	f.ctx.hasUI = false;
+	await f.run('export json');
+	assert.equal(calls, 0);
+	f.ctx.hasUI = true;
+	await f.run('export csv');
+	assert.equal(calls, 1);
+	assert.equal(fs.existsSync(path.dirname(target)), false);
+	f.ctx.ui.confirm = async (_title, file) => {
+		target = file;
+		fs.mkdirSync(path.dirname(file));
+		fs.writeFileSync(file, 'original');
+		return true;
+	};
+	await f.run('export csv 365');
+	assert.match(f.notifications.at(-1), /未覆盖/);
+	assert.equal(fs.readFileSync(target, 'utf8'), 'original');
+	fs.renameSync(path.dirname(target), path.dirname(target) + '-old');
+	fs.writeFileSync(path.dirname(target), 'blocked');
+	f.ctx.ui.confirm = async () => true;
+	await f.run('export json');
+	assert.match(f.notifications.at(-1), /导出失败/);
+	assert.equal(fs.readFileSync(path.dirname(target), 'utf8'), 'blocked');
+});
+
 test('help and long reports remain visible but excluded from subsequent model context', async t => {
 	const f = fixture(t);
 	for (const [command, label] of [['help', '用量总览'], ['daily 365', '近365天合计']]) {

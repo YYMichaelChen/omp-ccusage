@@ -24,6 +24,7 @@ const commands = [
 	['efficiency', '当前分支效率、上下文与压缩变化'],
 	['alerts', '设置本地用量提醒 · 默认关闭'],
 	['budget', '本月分服务商预算与订阅支出'],
+	['export', '确认后导出本地 CSV 或 JSON'],
 	['refresh', '丢弃用量缓存并重新统计'],
 	['help', '查看使用帮助'],
 ] as const;
@@ -593,7 +594,7 @@ function monthKey(date: Date): string {
 	return localDayKey(date.getTime()).slice(0, 7);
 }
 
-function cacheNotes(rows: UsageRow[], totals: Totals): string[] {
+function cacheCosts(rows: UsageRow[]) {
 	let read: number | undefined = 0;
 	let write: number | undefined = 0;
 	let saved: number | undefined = 0;
@@ -608,6 +609,11 @@ function cacheNotes(rows: UsageRow[], totals: Totals): string[] {
 		if (!usage.input || !prices?.input || requests !== undefined || rc === undefined || wc === undefined) saved = undefined;
 		else if (saved !== undefined) saved += cached * (prices.input / usage.input) - rc - wc;
 	}
+	return { read, write, saved };
+}
+
+function cacheNotes(rows: UsageRow[], totals: Totals): string[] {
+	const { read, write, saved } = cacheCosts(rows);
 	const net = saved === undefined ? '预计净节省 —（缺少逐请求单价或费用明细）'
 		: saved < 0 ? '预计额外成本 ' + fmtCost(-saved) : '预计净节省 ' + fmtCost(saved);
 	return [
@@ -2097,7 +2103,6 @@ function drillDetails(item: DashboardItem, level: DrillLevel | undefined): strin
 interface DashboardData {
 	obs: ObsRow[];
 	missingChildren: boolean;
-	period: DashboardPeriod;
 	range: TimeRange;
 	totals: Totals;
 	upstream: UpstreamSummary;
@@ -2128,7 +2133,7 @@ function dashboardRange(period: Exclude<DashboardPeriod, '自定义'>, now: Date
 }
 
 // One deduplicated snapshot per range. Page switches, search and sorting are local.
-async function dashboardData(store: ReturnType<typeof createUsageStore>, ctx: SessionContext, period: DashboardPeriod, range: TimeRange): Promise<DashboardData> {
+async function rangeSnapshot(store: ReturnType<typeof createUsageStore>, ctx: SessionContext, range: TimeRange): Promise<DashboardData> {
 	const branch = await store.branchData(ctx, true);
 	const disk = await store.readData(ctx, range.since);
 	const { rows, obs } = mergeData(branch, disk, range.since, range.until);
@@ -2139,7 +2144,7 @@ async function dashboardData(store: ReturnType<typeof createUsageStore>, ctx: Se
 	const monthly = days > 366;
 	const trend = monthly ? monthlyTotals(rows, end, (end.getFullYear() - start.getFullYear()) * 12 + end.getMonth() - start.getMonth() + 1)
 		: dailyTotals(rows, end, days);
-	return { period, range, rows, obs, totals: sumRows(rows), upstream: buildUpstreamSummary(obs, rows), trend, monthly,
+	return { range, rows, obs, totals: sumRows(rows), upstream: buildUpstreamSummary(obs, rows), trend, monthly,
 		incomplete: !!disk.incomplete, missingChildren: !!(branch.missingChildren || disk.missingChildren) };
 }
 
@@ -2352,7 +2357,7 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 			mode = 'list';
 			ui.requestRender();
 			try {
-				const result = await dashboardData(store, ctx, period, range);
+				const result = await rangeSnapshot(store, ctx, range);
 				if (ticket !== sequence) return;
 				data = result;
 				changePage(page);
@@ -2510,6 +2515,121 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 			},
 		};
 	}, { overlay: true, fullscreen: true });
+}
+
+const exportOptions = [['csv', '电子表格 · 近 N 天或 YYYY-MM'], ['json', '结构化数据 · 近 N 天或 YYYY-MM']];
+
+// Export only aggregate fields. Never serialize a UsageRow, Origin or captured response.
+function exportName(value?: string): string | null {
+	if (!value) return null;
+	if (/(?:^|\s)(?:[a-z]:[\\/]|[\\/]|~[\\/])|:\/\/|(?:bearer\s|\bsk-|gh[pousr]_|github_pat_|(?:token|secret|password|api[_-]?key)\s*[:=])/i.test(value)) return '[redacted]';
+	return value.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, '');
+}
+
+function exportCost(t: Totals | UpstreamPair) {
+	return { costUsd: t.unknownCosts ? null : t.cost, knownCostUsd: t.cost, unknownCostCount: t.unknownCosts ?? 0 };
+}
+
+function exportMetrics(t: Totals) {
+	return { requests: t.requests, inputTokens: t.input, outputTokens: t.output, cacheReadTokens: t.cacheRead,
+		cacheWriteTokens: t.cacheWrite, hitRate: cacheRatio(t), ...exportCost(t) };
+}
+
+function exportDocument(data: DashboardData) {
+	const { range, rows, totals } = data;
+	const meta = { startLocal: localDayKey(range.since), endLocal: localDayKey(range.until - 1),
+		sinceMs: range.since, untilExclusiveMs: range.until, incomplete: data.incomplete || data.missingChildren };
+	const records: Record<string, string | number | null>[] = [{ section: 'total', ...exportMetrics(totals) }];
+	for (const day of data.trend) records.push({ section: 'daily', date: day.label, ...exportMetrics(day.totals) });
+	const projectIds = new Map<string, string>();
+	for (const [key, t] of groupTotals(rows, r => r.origin?.project ?? '')) {
+		const project = 'P' + (projectIds.size + 1);
+		projectIds.set(key, project);
+		records.push({ section: 'project', project, name: exportName(projectLabel(key)), ...exportMetrics(t) });
+	}
+	const sessions = new Map<string, { project: string; totals: Totals }>();
+	for (const row of rows) {
+		const key = row.origin?.file ?? '';
+		let session = sessions.get(key);
+		if (!session) {
+			session = { project: projectIds.get(row.origin?.project ?? '')!, totals: emptyTotals() };
+			sessions.set(key, session);
+		}
+		addUsage(session.totals, row);
+	}
+	let index = 0;
+	for (const s of sessions.values()) records.push({ section: 'session', project: s.project, session: 'S' + ++index, ...exportMetrics(s.totals) });
+	for (const m of modelTotals(rows)) records.push({ section: 'model', model: exportName(m.model), ...exportMetrics(m.totals) });
+	for (const [provider, t] of groupTotals(rows, r => r.provider || '未知')) {
+		records.push({ section: 'provider', provider: exportName(provider), ...exportMetrics(t) });
+	}
+	const cache = new Map<string, UsageRow[]>();
+	for (const row of rows) {
+		const key = (row.provider ?? '') + '\0' + row.model;
+		const group = cache.get(key);
+		if (group) group.push(row);
+		else cache.set(key, [row]);
+	}
+	for (const group of cache.values()) {
+		const { read, write, saved } = cacheCosts(group);
+		records.push({ section: 'cache', provider: exportName(group[0].provider), model: exportName(group[0].model), ...exportMetrics(sumRows(group)),
+			cacheReadUsd: read ?? null, cacheWriteUsd: write ?? null, estimatedNetUsd: saved ?? null });
+	}
+	for (const p of data.upstream.pairs) records.push({ section: 'upstream', requested: exportName(p.requested), reported: exportName(p.reported),
+		status: !p.reported ? 'missing' : !p.requested ? 'unknown' : p.requested === p.reported ? 'match' : 'mismatch', captures: p.count, ...exportCost(p) });
+	return { meta, records };
+}
+
+function csvCell(value: unknown): string {
+	if (value == null) return '';
+	if (typeof value !== 'string') return String(value);
+	// Quoting alone does not stop spreadsheet formula evaluation.
+	const guard = /^\s*[=+\-@＝＋－＠]|^[\t\r\n]/u.test(value) ? "'" : '';
+	return '"' + guard + value.replaceAll('"', '""') + '"';
+}
+
+function exportCsv({ meta, records }: ReturnType<typeof exportDocument>): string {
+	const fields = new Set<string>();
+	for (const record of records) for (const key of Object.keys(record)) fields.add(key);
+	const columns = [...fields];
+	const prefix = Object.values(meta).map(csvCell).join(',') + ',';
+	const lines = [[...Object.keys(meta), ...columns].join(',')];
+	for (const record of records) lines.push(prefix + columns.map(key => csvCell(record[key])).join(','));
+	return '\ufeff' + lines.join('\r\n') + '\r\n';
+}
+
+async function exportUsage(ctx: ExtensionContext, store: ReturnType<typeof createUsageStore>, agentDir: string, args: string[]) {
+	const [format, period = '30'] = args;
+	const now = new Date();
+	const days = /^[1-9]\d{0,2}$/.test(period) && Number(period) <= 365;
+	const month = /^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(period) && period <= monthKey(now);
+	if (args.length > 2 || (format !== 'csv' && format !== 'json') || (!days && !month)) {
+		return ctx.ui.notify('用法：/ccusage export csv|json [1–365 或 YYYY-MM]，不能晚于本月', 'warning');
+	}
+	if (!ctx.hasUI || !ctx.ui.confirm) return ctx.ui.notify('导出需要交互确认，未写入文件', 'warning');
+	const range = historyPeriod(days ? { mode: 'daily', days: Number(period) } : { mode: 'month', month: period }, now);
+	const dates = localDayKey(range.since) + '_' + localDayKey(range.until - 1);
+	const folder = path.resolve(agentDir, 'exports');
+	const file = path.join(folder, 'ccusage-' + dates + '-' + now.getTime() + '.' + format);
+	if (!await ctx.ui.confirm('导出 ' + format.toUpperCase() + ' · ' + dates.replace('_', ' 至 '), file, { initialIndex: 1 })) return;
+	try {
+		const data = await rangeSnapshot(store, ctx, range);
+		const doc = exportDocument(data);
+		const content = format === 'csv' ? exportCsv(doc) : JSON.stringify(doc, null, 2) + '\n';
+		await fs.promises.mkdir(folder, { recursive: true, mode: 0o700 });
+		const handle = await fs.promises.open(file, 'wx', 0o600);
+		try {
+			try { await handle.writeFile(content); } finally { await handle.close(); }
+		} catch (error) {
+			await fs.promises.unlink(file);
+			throw error;
+		}
+		ctx.ui.notify((doc.meta.incomplete ? '日志不完整，仅导出已记录用量：' : '已导出：') + file, doc.meta.incomplete ? 'warning' : 'info');
+	} catch (error) {
+		const { code, syscall } = error as NodeJS.ErrnoException;
+		const reason = code === 'EEXIST' && syscall === 'open' ? '文件已存在，未覆盖：' : '导出失败，请检查目录和写入权限：';
+		ctx.ui.notify(reason + file, 'warning');
+	}
 }
 
 interface Budget {
@@ -2818,6 +2938,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 			let options: readonly (readonly string[])[];
 			if (arg === undefined) options = commands;
 			else if (sub === 'widget') options = widgetOptions;
+			else if (sub === 'export') options = exportOptions;
 			else if (sub === 'budget') options = budgetOptions;
 			else if (sub === 'alerts') options = alertOptions;
 			else if (sub === 'month' || sub === 'monthly') {
@@ -2848,6 +2969,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				ctx.ui.notify('用法：/ccusage month [YYYY-MM]，不能晚于本月', 'warning');
 				return;
 			}
+			if (sub === 'export') return exportUsage(ctx, store, agentDir, parts.slice(1));
 			if (sub === 'alerts') {
 				if (parts.length === 1) return displayReport(alertStatus(alerts));
 				const next = nextAlerts(alerts, parts.slice(1));
@@ -2913,6 +3035,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 					'/ccusage  用量总览 · 近 30 天',
 					...commands.map(([name, description]) => '  ' + name + (dayCommands.has(name) || name === 'upstream' || name === 'monthly' ? ' [N]' : name === 'month' ? ' [YYYY-MM]' : '') + '  ' + description),
 					'  up [today|session] [mismatch|missing] [N] · 不一致 / 未返回',
+					'  export csv|json [1–365 或 YYYY-MM] · 默认近 30 天',
 					'  budget set 服务商 月预算 月订阅支出 | remove 服务商（美元，- 表示未设置）',
 					'  alerts requests N | turn USD | daily USD | cache 百分数 连续次数 | upstream on | cooldown 秒 | off',
 					'/ccusage widget <选项>  当前：' + widgetMode + ' · ' + placement,
