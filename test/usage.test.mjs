@@ -220,6 +220,137 @@ test('dashboard adapts to resize, sorts, searches, scrolls and distinguishes unk
 	assert.equal(f.message().excludeFromContext, true);
 });
 
+test('drilling a project reconciles branch, nested tasks, rollups and unassigned usage without exposing content', async t => {
+	const f = fixture(t);
+	const folder = f.file.slice(0, -6);
+	fs.mkdirSync(path.join(folder, 'worker'), { recursive: true });
+	const task = { type: 'message', id: 'spawn', timestamp: Date.now(), message: { role: 'toolResult', toolName: 'task', content: 'private-tool', details: {
+		usage: { input: 12, output: 4, cost: { total: 13 } }, results: [{ id: 'sync', requests: 3 }],
+		progress: [{ id: 'sync' }, { id: 'worker' }, { id: 'missing' }], async: { jobId: 'worker' },
+	} } };
+	const child = usage('ch', 'child-response', 5);
+	child.message.content = 'private-output';
+	fs.writeFileSync(path.join(folder, 'worker.jsonl'), lines(prompt('child-user'), child, { type: 'message', id: 'nested', timestamp: Date.now(),
+		message: { role: 'toolResult', toolName: 'task', details: { async: { jobId: 'deep' } } } }));
+	fs.writeFileSync(path.join(folder, 'worker', 'deep.jsonl'), lines(usage('sub', 'nested-response', 3)));
+	fs.writeFileSync(path.join(folder, 'sync.jsonl'), lines(usage('sync', 'duplicate', 13)));
+	const user = prompt('u');
+	user.message.content = 'private-prompt';
+	f.branch.push(usage('before', 'pre', 1), user, usage('main', 'main', 2), task, prompt('u2'));
+	fs.writeFileSync(f.file, lines(...f.branch));
+	f.branch.push(usage('new', 'pending', 7));
+	const p = await panel(f);
+	const text = () => {
+		const s = p.text(115, 36);
+		assert.doesNotMatch(s, /private-|duplicate/);
+		return s;
+	};
+	assert.match(text(), /子任务日志缺失/);
+	await p.key('\x1b[C');
+	await p.key('\r');
+	assert.match(text(), /项目内会话[\s\S]*\$31\.00 +8 请求/);
+	await p.key('\r');
+	const turns = text();
+	assert.match(turns, /用户轮次[\s\S]*第 2 轮.*\$7\.00[\s\S]*第 1 轮 +6 .*\$23\.00[\s\S]*未归属用量.*\$1\.00/);
+	await p.key('\x1b[B'); await p.key('\r');
+	const requests = text();
+	assert.match(requests, /请求明细[\s\S]*\$23\.00 +6 请求/);
+	assert.equal(requests.match(/异步子任务/g).length, 2);
+	assert.equal(requests.match(/同步汇总/g).length, 1);
+	assert.match(requests, /同步汇总.*3 .*\$13\.00/);
+	await p.key('/'); await p.key('同步'); await p.key('\r'); await p.key('\r');
+	assert.match(text(), /仅有同步汇总，无法展开单次请求[\s\S]*请求次数 +3/);
+	await p.key('\x1b'); await p.key('\x1b'); await p.key('/'); await p.key('异步'); await p.key('\r'); await p.key('\r');
+	assert.match(text(), /发起轮次 +第 1 轮[\s\S]*响应 ID +(child|nested)-response/);
+	await p.key('\x1b'); await p.key('\x1b[D');
+	assert.match(text(), /› 第 1 轮/);
+	await p.key('\x1b[B'); await p.key('\r'); await p.key('\r');
+	assert.match(text(), /无可靠的发起轮次[\s\S]*响应 ID +pre/);
+	for (let i = 0; i < 5; i++) await p.key('\x1b');
+	await p.mounted;
+	assert.equal(f.message(), undefined);
+});
+
+test('disk turns follow parent links across appends, sibling branches, stale tails and forks', async t => {
+	const f = fixture(t);
+	const log = f.file + '.history.jsonl';
+	const entry = (id, parentId, cost) => ({ ...usage(id, id, cost), parentId });
+	const first = entry('a', 'u1', 3);
+	const task = { type: 'message', id: 'launch', parentId: 'a', timestamp: Date.now(), message: {
+		role: 'toolResult', toolName: 'task', details: { async: { jobId: 'bg' } },
+	} };
+	fs.mkdirSync(log.slice(0, -6));
+	fs.writeFileSync(path.join(log.slice(0, -6), 'bg.jsonl'), lines(usage('bg', 'background', 9)));
+	fs.writeFileSync(log, lines({ type: 'session', id: 'ancestor' }, prompt('u1'), first, task) + JSON.stringify(prompt('u2')));
+	await f.run('daily 7');
+	fs.appendFileSync(log, '\n' + lines(entry('b', 'u2', 5), { type: 'label', id: 'bridge', parentId: 'a' }, entry('late', 'bridge', 2), entry('lost', 'absent', 1)));
+	fs.writeFileSync(f.file + '.fork.jsonl', lines({ type: 'session', id: 'fork', branchOf: 'ancestor' }, prompt('u1'), first, entry('new', 'a', 4)));
+	const p = await panel(f);
+	await p.key('\r');
+	assert.match(p.text(), /ancestor.*\$20\.00[\s\S]*fork.*\$4\.00/);
+	await p.key('\r');
+	assert.match(p.text(), /第 2 轮.*\$5\.00[\s\S]*第 1 轮.*\$14\.00[\s\S]*未归属用量.*\$1\.00/);
+	await p.key('\x1b'); await p.key('\x1b[B'); await p.key('\r');
+	assert.match(p.text(), /第 1 轮.*\$4\.00/);
+	await p.key('r');
+	assert.match(p.text(), /项目排名/);
+	await p.key('\x1b'); await p.mounted;
+});
+
+test('return restores sorted, filtered and scrolled lists, even with identical project and session suffixes', async t => {
+	const f = fixture(t);
+	for (let i = 0; i < 22; i++) {
+		const n = String(i).padStart(2, '0');
+		fs.writeFileSync(f.file + n + '.jsonl', lines({ type: 'session', id: n + '-same-ending', cwd: '/work/' + n + '/same' }, prompt('u'), usage(n, 'r' + n, i + 1)));
+	}
+	const p = await panel(f);
+	const screen = () => p.text(60, 14);
+	await p.key('/'); await p.key('same'); await p.key('\r');
+	for (let i = 0; i < 3; i++) await p.key('s');
+	screen();
+	for (let i = 0; i < 14; i++) { await p.key('\x1b[B'); screen(); }
+	const before = screen();
+	assert.match(before, /15\/22 +名称 +\/same[\s\S]*› \/work\/14\/same.*\$15\.00/);
+	await p.key('\r'); await p.key('s');
+	const sessions = screen();
+	assert.match(sessions, /项目内会话[\s\S]*\$15\.00 +1 请求/);
+	await p.key('\r'); await p.key('\r'); await p.key('\r');
+	assert.match(p.text(), /响应 ID +r14/);
+	await p.key('\x1b'); await p.key('\x1b'); await p.key('\x1b');
+	assert.equal(screen(), sessions);
+	await p.key('\x1b');
+	assert.equal(screen(), before);
+	await p.key('\x1b'); await p.key('\x1b'); await p.mounted;
+});
+
+test('provider models stay scoped; upstream records link only to in-range assistant calls', async t => {
+	const f = fixture(t);
+	const r = usage('a', 'linked', { total: 3, input: 1, cacheRead: 0.5 });
+	r.message.provider = 'alpha';
+	const other = usage('b', 'other', 2);
+	other.message.provider = 'beta';
+	f.branch.push(prompt('u'), r, other, usage('old', 'outside', 6, Date.now() - 9 * 86400000),
+		upstream('linked', 'different'), upstream('outside', 'different'), upstream('other', ''));
+	const p = await panel(f);
+	for (let i = 0; i < 4; i++) await p.key('\x1b[C');
+	await p.key('\r');
+	assert.match(p.text(), /服务商模型.*alpha[\s\S]*model.*\$3\.00/);
+	assert.doesNotMatch(p.text(), /beta|\$5\.00/);
+	await p.key('\r');
+	assert.match(p.text(), /缓存读取 +90[\s\S]*读取费用 \$0\.50.*预计净节省 \$8\.50/);
+	await p.key('\x1b'); await p.key('\x1b'); await p.key('\x1b[C'); await p.key('\x1b[C');
+	await p.key('\r');
+	assert.match(p.text(), /上游记录[\s\S]*≥\$3\.00 +2 捕获[\s\S]*关联请求 1 · 未关联 1/);
+	await p.key('\r');
+	assert.match(p.text(), /返回模型 +different[\s\S]*响应 ID +linked[\s\S]*等效费用 +\$3\.00/);
+	await p.key('\x1b'); await p.key('\x1b[B'); await p.key('\r');
+	assert.match(p.text(), /未关联 · 范围内无对应请求[\s\S]*outside/);
+	assert.doesNotMatch(p.text(), /请求次数|\$6\.00/);
+	await p.key('\x1b'); await p.key('\x1b'); await p.key('\x1b[B'); await p.key('\r'); await p.key('\r');
+	assert.match(p.text(), /返回模型 +未返回[\s\S]*响应 ID +other/);
+	await p.key('\x1b'); await p.key('\x1b'); await p.key('\x1b'); await p.mounted;
+});
+
 test('help and long reports remain visible but excluded from subsequent model context', async t => {
 	const f = fixture(t);
 	for (const [command, label] of [['help', '用量总览'], ['daily 365', '近365天合计']]) {

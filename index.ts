@@ -45,6 +45,8 @@ interface UsageFields {
 }
 
 interface UsageRow {
+	turnId?: string;
+	child?: boolean;
 	prices?: { input?: number; read?: number; write?: number };
 	provider?: string;
 	turn?: number;
@@ -225,7 +227,8 @@ interface SessionData {
 	rows: UsageRow[];
 	obs: ObsRow[];
 	incomplete?: boolean;
-	children?: Set<string>;
+	children?: Map<string, TurnRef | undefined>;
+	missingChildren?: boolean;
 	origin?: Origin;
 	lineage?: { sessions: Map<string, Origin>; entries?: Map<string, number> };
 }
@@ -276,15 +279,25 @@ function modelTotals(rows: UsageRow[]): ModelMetric[] {
 		.sort((a, b) => b.totals.cost - a.totals.cost);
 }
 
-function startsTurn(entry: ReturnType<ExtensionContext['sessionManager']['getBranch']>[number]): boolean {
-	const msg = entry.type === 'message' ? entry.message : entry.type === 'custom_message' ? entry : undefined;
-	if (!msg) return false;
-	if ('role' in msg && msg.role === 'user') return !msg.synthetic && msg.attribution !== 'agent';
-	return 'customType' in msg && 'attribution' in msg && msg.attribution === 'user' &&
+interface TurnRef { turn: number; turnId?: string }
+
+// Only IDs and turn numbers survive parsing. A late record can point back to an
+// older branch, so the most recent user message alone is not sufficient.
+interface TurnIndex {
+	count: number;
+	current?: TurnRef;
+	byId: Map<string, TurnRef>;
+}
+
+function startsTurn(entry: object & { type: unknown }): boolean {
+	const msg = entry.type === 'message' && 'message' in entry ? entry.message : entry.type === 'custom_message' ? entry : undefined;
+	if (!msg || typeof msg !== 'object') return false;
+	if ('role' in msg && msg.role === 'user') return !('synthetic' in msg && msg.synthetic) && !('attribution' in msg && msg.attribution === 'agent');
+	return 'customType' in msg && typeof msg.customType === 'string' && 'attribution' in msg && msg.attribution === 'user' &&
 		['skill-prompt', 'btw-inject', 'collab-prompt'].includes(msg.customType);
 }
 
-function collectEntry(data: SessionData, o: unknown, file: string): void {
+function collectEntry(data: SessionData, o: unknown, file: string, turn?: TurnRef): void {
 	if (!o || typeof o !== 'object' || !('type' in o)) return;
 	if (o.type === 'session') {
 		if (data.origin?.file === file) {
@@ -318,6 +331,8 @@ function collectEntry(data: SessionData, o: unknown, file: string): void {
 			row.requests = results.reduce((n, r) => n + toNum(r?.requests), 0) || 1;
 			row.origin = data.origin;
 			row.entryId = entryId;
+			if (turn) Object.assign(row, turn);
+			if (data.origin?.file !== file) row.child = true;
 			data.rows.push(row);
 		}
 		if (file.endsWith('.jsonl') && details.async) {
@@ -325,7 +340,8 @@ function collectEntry(data: SessionData, o: unknown, file: string): void {
 				: Array.isArray(details.async.jobIds) ? details.async.jobIds : [details.async.jobId];
 			for (const id of ids) {
 				if (typeof id !== 'string' || !id || /[\\/:]/.test(id) || results.some(r => r?.id === id)) continue;
-				(data.children ??= new Set()).add(path.join(file.slice(0, -6), id + '.jsonl'));
+				const child = path.join(file.slice(0, -6), id + '.jsonl');
+				if (!data.children?.has(child)) (data.children ??= new Map()).set(child, turn);
 			}
 		}
 		return;
@@ -343,14 +359,28 @@ function collectEntry(data: SessionData, o: unknown, file: string): void {
 	if ('provider' in m && typeof m.provider === 'string') row.provider = m.provider.trim().replace(/[\x00-\x1f\x7f]/g, '');
 	row.origin = data.origin;
 	row.entryId = entryId;
+	if (turn) Object.assign(row, turn);
+	if (data.origin?.file !== file) row.child = true;
 	data.rows.push(row);
 }
 
-function parseSessionLine(data: SessionData, line: string, file: string): void {
-	if (!line.includes('"session"') && !line.includes('"upstream-model"') && !line.includes('"model_usage"') && !line.includes('"task"') && !(line.includes('"assistant"') && line.includes('"usage"'))) return;
+function parseSessionLine(data: SessionData, line: string, file: string, index?: TurnIndex, prior?: TurnIndex): void {
+	if (!index && !line.includes('"upstream-model"') && !line.includes('"model_usage"') && !line.includes('"task"') && !(line.includes('"assistant"') && line.includes('"usage"'))) return;
 	let entry: unknown;
-	try { entry = JSON.parse(line); } catch { return; }
-	collectEntry(data, entry, file);
+	try { entry = JSON.parse(line); } catch {
+		if (index && line.trim()) index.current = undefined;
+		return;
+	}
+	if (index && entry && typeof entry === 'object' && 'type' in entry && entry.type !== 'session') {
+		const id = 'id' in entry && typeof entry.id === 'string' ? entry.id : undefined;
+		if (startsTurn(entry)) index.current = { turn: ++index.count, turnId: id };
+		else if ('parentId' in entry) {
+			const parent = entry.parentId;
+			index.current = typeof parent === 'string' ? index.byId.get(parent) ?? prior?.byId.get(parent) : undefined;
+		}
+		if (id && index.current) index.byId.set(id, index.current);
+	}
+	collectEntry(data, entry, file, index?.current);
 }
 
 // A fork can copy a response-less entry (or reset its cost). Only defer to an
@@ -405,6 +435,10 @@ function upstreamRate(matched: number, count: number): string {
 	return count > 0 ? ((matched / count) * 100).toFixed(1) + '%' : '—';
 }
 
+function upstreamKey(o: ObsRow | UpstreamPair): string {
+	return `${o.requested ?? ''}\u0000${o.reported ?? ''}\u0000${o.reported ? '' : (o.source ?? '')}`;
+}
+
 function buildUpstreamSummary(obs: ObsRow[], rows: UsageRow[]): UpstreamSummary {
 	const usageByResp = new Map<string, UsageRow['usage']>();
 	let requests = 0;
@@ -427,7 +461,7 @@ function buildUpstreamSummary(obs: ObsRow[], rows: UsageRow[]): UpstreamSummary 
 		else if (o.reported === o.requested) matched++;
 		else mismatch++;
 
-		const key = `${o.requested ?? ''}\u0000${o.reported ?? ''}\u0000${o.reported ? '' : (o.source ?? '')}`;
+		const key = upstreamKey(o);
 		const p: UpstreamPair = pairMap.get(key) ?? { requested: o.requested, reported: o.reported, source: o.source, count: 0, cost: 0 };
 		p.count += 1;
 		const cost = usageByResp.get(o.responseId)?.cost;
@@ -1140,6 +1174,7 @@ function renderPlainFallback(model: ReportModel): string {
 }
 
 interface FileCache extends SessionData {
+	turns?: TurnIndex;
 	stat: fs.Stats;
 	offset: number;
 	head: Buffer;
@@ -1172,6 +1207,9 @@ async function updateFile(file: string, previous: FileCache | undefined, buffer:
 		let head = base?.head ?? Buffer.alloc(0);
 		const origin = parent ?? base?.origin ?? makeOrigin(file);
 		const added: SessionData = { rows: [], obs: [], origin };
+		const turns: TurnIndex | undefined = parent ? undefined : {
+			count: base?.turns?.count ?? 0, current: base?.turns?.current, byId: new Map(),
+		};
 		const tail: SessionData = { rows: [], obs: [], origin };
 		const parts: Buffer[] = [];
 		while (pos < stat.size) {
@@ -1187,7 +1225,7 @@ async function updateFile(file: string, previous: FileCache | undefined, buffer:
 					line = Buffer.concat(parts).toString('utf8');
 					parts.length = 0;
 				} else line = chunk.toString('utf8', start, end);
-				parseSessionLine(added, line, file);
+				parseSessionLine(added, line, file, turns, base?.turns);
 				start = end + 1;
 			}
 			if (start) {
@@ -1197,7 +1235,12 @@ async function updateFile(file: string, previous: FileCache | undefined, buffer:
 			if (start < bytesRead) parts.push(Buffer.from(chunk.subarray(start)));
 			pos += bytesRead;
 		}
-		if (parts.length) parseSessionLine(tail, Buffer.concat(parts).toString('utf8'), file);
+		if (turns && base?.turns) {
+			for (const [id, ref] of turns.byId) base.turns.byId.set(id, ref);
+			turns.byId = base.turns.byId;
+		}
+		if (parts.length) parseSessionLine(tail, Buffer.concat(parts).toString('utf8'), file,
+			turns && { ...turns, byId: new Map() }, turns);
 		if (head.length > offset) head = head.subarray(0, offset);
 		// Publish only after the entire read succeeds, never a partial append.
 		const data = base ?? added;
@@ -1205,8 +1248,10 @@ async function updateFile(file: string, previous: FileCache | undefined, buffer:
 			for (const r of added.rows) base.rows.push(r);
 			for (const o of added.obs) base.obs.push(o);
 		}
-		if (base && added.children) for (const child of added.children) (base.children ??= new Set()).add(child);
-		return { rows: data.rows, obs: data.obs, children: data.children, origin, stat, offset, head, anchor, tail };
+		if (base && added.children) for (const [child, ref] of added.children) {
+			if (!base.children?.has(child)) (base.children ??= new Map()).set(child, ref);
+		}
+		return { rows: data.rows, obs: data.obs, children: data.children, turns, origin, stat, offset, head, anchor, tail };
 	} finally {
 		await handle.close();
 	}
@@ -1303,7 +1348,7 @@ function createUsageStore(agentDir: string) {
 	let logs = new LogCache();
 	let todayCache: { root: string; midnight: number; scanned: number; data: SessionData } | undefined;
 	let pending: { root: string; since: number; promise: Promise<SessionData> } | undefined;
-	let cursor: { file: string; index: number; id: string; data: SessionData; turn?: number; priorChildren?: Set<string>; turns: number; childTurns: Map<string, number> } | undefined;
+	let cursor: { file: string; index: number; id: string; data: SessionData; turn?: number; priorChildren?: Set<string>; turns: number; current?: TurnRef } | undefined;
 
 	function invalidateLogs() {
 		logs = new LogCache();
@@ -1313,7 +1358,7 @@ function createUsageStore(agentDir: string) {
 	}
 
 	async function includeChildren(cache: LogCache, data: SessionData, files: Set<string>, options: {
-		seen?: Set<string>; roots?: Map<string, Origin>; childTurns?: Map<string, number>; since?: number;
+		seen?: Set<string>; roots?: Map<string, Origin>; childTurns?: Map<string, TurnRef | undefined>; since?: number;
 	}): Promise<void> {
 		const { seen, roots, childTurns, since = 0 } = options;
 		const { childReads } = cache;
@@ -1336,12 +1381,15 @@ function createUsageStore(agentDir: string) {
 				childReads.set(file, reading);
 			}
 			const child = await reading;
-			if (!child) continue;
+			if (!child) {
+				data.missingChildren = true;
+				continue;
+			}
 			for (const part of [child, child.tail]) {
 				const turn = childTurns?.get(file);
-				for (const r of part.rows) if (r.ts >= since) data.rows.push(turn ? { ...r, turn } : r);
+				for (const r of part.rows) if (r.ts >= since) data.rows.push(turn ? { ...r, ...turn } : r);
 				for (const o of part.obs) if (o.ts >= since) data.obs.push(o);
-				if (part.children) for (const nested of part.children) {
+				if (part.children) for (const nested of part.children.keys()) {
 					files.add(nested);
 					if (owner) roots?.set(nested, owner);
 					if (turn) childTurns?.set(nested, turn);
@@ -1359,29 +1407,24 @@ function createUsageStore(agentDir: string) {
 			const origin = makeOrigin(source, ctx.sessionManager.getCwd?.() || ctx.cwd, ctx.sessionManager.getSessionId?.());
 			const header = ctx.sessionManager.getHeader?.();
 			if (header) readAncestry(origin, header);
-			cursor = { file: source, index: 0, id: '', turns: 0, childTurns: new Map(), data: { rows: [], obs: [], origin } };
+			cursor = { file: source, index: 0, id: '', turns: 0, data: { rows: [], obs: [], origin } };
 		}
 		for (let i = cursor.index; i < entries.length; i++) {
 			if (startsTurn(entries[i])) {
 				cursor.turns++;
 				cursor.turn = cursor.data.rows.length;
-				cursor.priorChildren = cursor.data.children && new Set(cursor.data.children);
+				cursor.current = { turn: cursor.turns, turnId: entries[i].id };
+				cursor.priorChildren = cursor.data.children && new Set(cursor.data.children.keys());
 			}
-			const before = cursor.data.rows.length;
-			const children = cursor.data.children?.size ?? 0;
-			collectEntry(cursor.data, entries[i], source);
-			if (cursor.data.rows.length > before) cursor.data.rows[before].turn = cursor.turns;
-			if (cursor.data.children && cursor.data.children.size !== children) {
-				for (const child of cursor.data.children) if (!cursor.childTurns.has(child)) cursor.childTurns.set(child, cursor.turns);
-			}
+			collectEntry(cursor.data, entries[i], source, cursor.current);
 		}
 		cursor.index = entries.length;
 		cursor.id = entries.at(-1)?.id ?? '';
 		const { data, turn, turns, priorChildren } = cursor;
 		const cache = logs;
-		const childTurns = analyzeTurns ? new Map(cursor.childTurns) : undefined;
+		const childTurns = analyzeTurns && data.children ? new Map(data.children) : undefined;
 		const latest = data.obs.at(-1);
-		const current = new Set(data.children);
+		const current = new Set(data.children?.keys());
 		if (priorChildren) for (const file of priorChildren) current.delete(file);
 		const extra: SessionData = { rows: [], obs: [], origin: data.origin };
 		const active = turn === undefined ? [] : data.rows.slice(turn);
@@ -1389,7 +1432,7 @@ function createUsageStore(agentDir: string) {
 		if (current.size) await includeChildren(cache, extra, current, { childTurns });
 		const totals = turn === undefined ? emptyTotals() : sumRows(mergeData({ rows: active, obs: [] }, extra, 0).rows);
 		if (priorChildren) await includeChildren(cache, extra, new Set(priorChildren), { childTurns });
-		return { ...(extra.rows.length || extra.obs.length ? mergeData(branch, extra, 0) : branch), turn: totals, turns, latest, origin: data.origin };
+		return { ...(extra.rows.length || extra.obs.length ? mergeData(branch, extra, 0) : branch), turn: totals, turns, latest, origin: data.origin, missingChildren: extra.missingChildren };
 	}
 
 	function sessionsRoot(ctx: SessionContext): string {
@@ -1402,6 +1445,7 @@ function createUsageStore(agentDir: string) {
 		const data: SessionData = { rows: [], obs: [] };
 		const seen = new Set<string>();
 		const roots = new Map<string, Origin>();
+		const childTurns = new Map<string, TurnRef | undefined>();
 		const sessions = new Map<string, Origin>();
 		let buffer: Buffer | undefined;
 		let dirs: fs.Dirent[];
@@ -1440,13 +1484,16 @@ function createUsageStore(agentDir: string) {
 					sessions.set(hit.origin.session, hit.origin);
 				}
 				for (const records of [hit, hit.tail]) {
-					if (records.children && records.origin) for (const child of records.children) roots.set(child, records.origin);
+					if (records.children && records.origin) for (const [child, ref] of records.children) {
+						roots.set(child, records.origin);
+						childTurns.set(child, ref);
+					}
 					for (const r of records.rows) if (r.ts >= since) data.rows.push(r);
 					for (const o of records.obs) if (o.ts >= since) data.obs.push(o);
 				}
 			}
 		}
-		if (roots.size) await includeChildren(cache, data, new Set(roots.keys()), { seen, roots, since });
+		if (roots.size) await includeChildren(cache, data, new Set(roots.keys()), { seen, roots, childTurns, since });
 		data.lineage = { sessions };
 		for (const file of cache.keys()) if (!seen.has(file)) cache.delete(file);
 		return data;
@@ -1811,26 +1858,28 @@ function monthlyTotals(rows: UsageRow[], now: Date, months: number): MetricRow[]
 	return periods;
 }
 
-function rankedSessions(rows: UsageRow[], limit?: number): { top: MetricRow[]; count: number } {
+function rankedSessions(rows: UsageRow[], limit?: number, interactive = false): { top: DashboardMetric[]; count: number } {
 	const origins = new Map<string, Origin>();
 	const sessions = ranked(rows, r => {
 		if (r.origin) origins.set(r.origin.file, r.origin);
 		return r.origin?.file ?? '';
 	});
-	const top = limit === undefined ? sessions : sessions.slice(0, limit);
+	const top: DashboardMetric[] = limit === undefined ? sessions : sessions.slice(0, limit);
 	for (const row of top) {
 		const origin = origins.get(row.label);
+		if (interactive) row.key = row.label;
 		row.label = origin ? origin.session.replace(/[\x00-\x1f\x7f]/g, '').slice(-10) + ' · ' + projectLabel(origin.project) : '未知';
 	}
 	return { top, count: sessions.length };
 }
 
-function rankedProjects(selected: UsageRow[]): MetricRow[] {
-	const projects = ranked(selected, r => r.origin?.project ?? '未知');
+function rankedProjects(selected: UsageRow[], interactive = false): DashboardMetric[] {
+	const projects: DashboardMetric[] = ranked(selected, r => r.origin?.project ?? '未知');
 	const names = new Map<string, number>();
 	for (const p of projects) {
 		const name = projectLabel(p.label);
 		names.set(name, (names.get(name) ?? 0) + 1);
+		if (interactive) p.key = p.label;
 	}
 	for (const p of projects) {
 		const name = projectLabel(p.label);
@@ -1843,8 +1892,129 @@ const dashboardPages = ['总览', '项目', '会话', '模型', '服务商', '�
 type DashboardPage = typeof dashboardPages[number];
 const dashboardPeriods = ['今日', '昨日', '本周', '近 7 天', '本月', '近 30 天', '上月', '自定义'] as const;
 type DashboardPeriod = typeof dashboardPeriods[number];
-type DashboardItem = MetricRow | { label: string; pair: UpstreamPair };
+type DashboardMetric = MetricRow & { key?: string; record?: UsageRow };
+type DashboardItem = DashboardMetric | { label: string; pair: UpstreamPair; capture?: ObsRow; record?: UsageRow };
+interface DrillLevel {
+	name: '项目内会话' | '用户轮次' | '请求明细' | '服务商模型' | '上游记录';
+	parent: DashboardItem;
+	rows: UsageRow[];
+	items: DashboardItem[];
+	notes?: string[];
+}
+
+function turnKey(row: UsageRow): string {
+	return row.turnId ? 'id:' + row.turnId : String(row.turn ?? 0);
+}
+
+function turnItems(rows: UsageRow[]): DashboardMetric[] {
+	const numbers = new Map<string, number>();
+	for (const row of rows) {
+		const key = turnKey(row);
+		if (!numbers.has(key)) numbers.set(key, row.turn ?? 0);
+	}
+	// An active branch and a historical sibling can have the same ordinal.
+	const used = new Set<number>();
+	const repeated = new Set<number>();
+	for (const n of numbers.values()) {
+		if (used.has(n)) repeated.add(n);
+		used.add(n);
+	}
+	return Array.from(groupTotals(rows, turnKey), ([key, totals]) => {
+		const n = numbers.get(key)!;
+		const suffix = repeated.has(n) ? ' · ' + key.slice(3) : '';
+		return { key, totals, n, label: n ? '第 ' + n + ' 轮' + suffix : '未归属用量' };
+	}).sort((a, b) => b.n - a.n);
+}
+
+function recordTime(ts: number): string {
+	return localDayKey(ts) + ' ' + new Date(ts).toTimeString().slice(0, 8);
+}
+
+function usageKind(row: UsageRow): string {
+	if (row.requests !== undefined) return '同步汇总';
+	if (row.auxiliary) return '辅助调用';
+	return row.child ? '异步子任务' : '主模型';
+}
+
+function requestItems(rows: UsageRow[]): DashboardMetric[] {
+	return rows.map(record => {
+		const totals = emptyTotals();
+		addUsage(totals, record);
+		return { label: usageKind(record) + ' · ' + record.model + ' · ' + recordTime(record.ts), totals, record };
+	}).sort((a, b) => b.record.ts - a.record.ts);
+}
+
+function captureLevel(data: DashboardData, parent: DashboardItem & { pair: UpstreamPair }): DrillLevel {
+	const byResponse = new Map<string, UsageRow>();
+	for (const r of data.rows) if (r.responseId && !r.auxiliary) byResponse.set(r.responseId, r);
+	const rows: UsageRow[] = [];
+	const items: DashboardItem[] = [];
+	const key = upstreamKey(parent.pair);
+	for (const capture of data.obs) {
+		if (upstreamKey(capture) !== key) continue;
+		const record = byResponse.get(capture.responseId);
+		if (record) rows.push(record);
+		const label = (record ? '已关联' : '未关联') + ' · ' + recordTime(capture.ts) + ' · ' + capture.responseId;
+		items.push({ label, capture, record, pair: { ...capture, count: 1, cost: record?.usage.cost ?? 0,
+			unknownCosts: record?.usage.cost === undefined ? 1 : 0 } });
+	}
+	return { name: '上游记录', parent, rows, items, notes: ['关联请求 ' + rows.length + ' · 未关联 ' + (items.length - rows.length)] };
+}
+
+function drillInto(data: DashboardData, page: DashboardPage, level: DrillLevel | undefined, parent: DashboardItem): DrillLevel | undefined {
+	if ('pair' in parent) return parent.capture ? undefined : captureLevel(data, parent);
+	const source = level?.rows ?? data.rows;
+	switch (level?.name ?? page) {
+		case '总览': case '项目': {
+			const rows = source.filter(r => (r.origin?.project ?? '未知') === parent.key);
+			return { name: '项目内会话', parent, rows, items: rankedSessions(rows, undefined, true).top };
+		}
+		case '项目内会话': case '会话': {
+			const rows = source.filter(r => (r.origin?.file ?? '') === parent.key);
+			return { name: '用户轮次', parent, rows, items: turnItems(rows) };
+		}
+		case '用户轮次': {
+			const rows = source.filter(r => turnKey(r) === parent.key);
+			return { name: '请求明细', parent, rows, items: requestItems(rows) };
+		}
+		case '服务商': {
+			const rows = source.filter(r => (r.provider || '未知') === parent.label);
+			const items = modelTotals(rows).map(({ model, totals }) => ({ label: model, key: model, totals }));
+			return { name: '服务商模型', parent, rows, items, notes: cacheNotes(rows, parent.totals) };
+		}
+	}
+}
+
+function recordDetails(row: UsageRow): string[] {
+	const type = usageKind(row);
+	const details = [type + ' · ' + recordTime(row.ts), '服务商  ' + (row.provider || '未知'), '模型  ' + row.model];
+	if (row.origin) details.push('项目  ' + projectLabel(row.origin.project), '会话  ' + row.origin.session);
+	details.push(row.turn ? '发起轮次  第 ' + row.turn + ' 轮' : '未归属用量 · 无可靠的发起轮次');
+	if (row.requests !== undefined) details.push('仅有同步汇总，无法展开单次请求');
+	else if (row.responseId) details.push('响应 ID  ' + row.responseId);
+	return details;
+}
+
+function drillDetails(item: DashboardItem, level: DrillLevel | undefined): string[] {
+	if (item.record) {
+		const row = item.record;
+		const metrics = 'pair' in item ? sumRows([row]) : item.totals;
+		const details = recordDetails(row);
+		if ('pair' in item) details.unshift(item.pair.requested || '未知', '返回模型  ' + (item.pair.reported || '未返回'));
+		return [...details, ...itemDetails({ label: '用量', totals: metrics }), ...cacheNotes([row], metrics)];
+	}
+	if ('pair' in item && item.capture) return ['未关联 · 范围内无对应请求', '捕获时间  ' + recordTime(item.capture.ts),
+		'响应 ID  ' + item.capture.responseId, ...itemDetails(item)];
+	const lines = itemDetails(item);
+	if (level?.name === '服务商模型' && 'totals' in item) {
+		const rows = level.rows.filter(r => r.model === item.key);
+		lines.push('服务商  ' + level.parent.label, ...cacheNotes(rows, item.totals));
+	}
+	return lines;
+}
 interface DashboardData {
+	obs: ObsRow[];
+	missingChildren: boolean;
 	period: DashboardPeriod;
 	range: TimeRange;
 	totals: Totals;
@@ -1877,7 +2047,7 @@ function dashboardRange(period: Exclude<DashboardPeriod, '自定义'>, now: Date
 
 // One deduplicated snapshot per range. Page switches, search and sorting are local.
 async function dashboardData(store: ReturnType<typeof createUsageStore>, ctx: SessionContext, period: DashboardPeriod, range: TimeRange): Promise<DashboardData> {
-	const branch = await store.branchData(ctx);
+	const branch = await store.branchData(ctx, true);
 	const disk = await store.readData(ctx, range.since);
 	const { rows, obs } = mergeData(branch, disk, range.since, range.until);
 	const start = new Date(range.since);
@@ -1887,14 +2057,15 @@ async function dashboardData(store: ReturnType<typeof createUsageStore>, ctx: Se
 	const monthly = days > 366;
 	const trend = monthly ? monthlyTotals(rows, end, (end.getFullYear() - start.getFullYear()) * 12 + end.getMonth() - start.getMonth() + 1)
 		: dailyTotals(rows, end, days);
-	return { period, range, rows, totals: sumRows(rows), upstream: buildUpstreamSummary(obs, rows), trend, monthly, incomplete: !!disk.incomplete };
+	return { period, range, rows, obs, totals: sumRows(rows), upstream: buildUpstreamSummary(obs, rows), trend, monthly,
+		incomplete: !!disk.incomplete, missingChildren: !!(branch.missingChildren || disk.missingChildren) };
 }
 
 function dashboardItems(data: DashboardData, page: DashboardPage): DashboardItem[] {
 	const { rows } = data;
 	switch (page) {
-		case '总览': case '项目': return rankedProjects(rows);
-		case '会话': return rankedSessions(rows).top;
+		case '总览': case '项目': return rankedProjects(rows, true);
+		case '会话': return rankedSessions(rows, undefined, true).top;
 		case '模型': return modelTotals(rows).map(({ model, totals }) => ({ label: model, totals }));
 		case '服务商': return ranked(rows, r => r.provider || '未知');
 		case '缓存': return ranked(rows, r => (r.provider ? r.provider + ' / ' : '') + r.model);
@@ -1918,10 +2089,10 @@ function dashboardTrend(series: MetricRow[], width: number, theme: ThemeLike): s
 
 const dashboardSorts = ['默认', '费用', '次数', '名称'] as const;
 const dashboardHelp = [
-	'← →   切换页面，保留时间范围', '↑ ↓   选择一行，PgUp / PgDn 翻页', 'Enter   查看选中项详情',
+	'← →   切换页面，保留时间范围', '↑ ↓   选择一行，PgUp / PgDn 翻页', 'Enter   逐级查看或打开明细', 'D   直接查看当前行汇总', '←   下钻时返回上层，保留筛选和位置',
 	'Tab / Shift+Tab   后一个 / 前一个时间范围', 'C   自定义起止日期（包含首尾两天）',
 	'/   搜索当前列表，Enter 应用，Esc 取消', 'S   切换默认、费用、次数、名称排序',
-	'R   重新读取日志并刷新所选范围', 'Esc   返回、清除搜索或关闭面板',
+	'R   重新读取日志；刷新或换日期回到顶层', 'Esc   返回、清除搜索或关闭面板',
 	'费用为 API 等效估算。— 未知，≥ 已知小计。', '趋势从左到右，? 表示该段费用不完整。',
 ];
 
@@ -1938,9 +2109,9 @@ function itemDetails(item: DashboardItem): string[] {
 		'费用未知的请求  ' + (t.unknownCosts ?? 0)];
 }
 
-function dashboardTable(items: DashboardItem[], page: DashboardPage, width: number, theme: ThemeLike, selected: number, peak: number): string[] {
+function dashboardTable(items: DashboardItem[], page: DashboardPage, width: number, theme: ThemeLike, selected: number, peak: number, level?: DrillLevel): string[] {
 	const pairs = page === '上游';
-	const title = page === '总览' ? '项目' : pairs ? '请求 → 返回' : page === '趋势' ? '日期' : page;
+	const title = level?.name ?? (page === '总览' ? '项目' : pairs ? '请求 → 返回' : page === '趋势' ? '日期' : page);
 	const costW = Math.max(7, ...items.map(i => plainWidth(totalCost('pair' in i ? i.pair : i.totals))));
 	const count = width >= 37;
 	const tokens = !pairs && width >= 72;
@@ -1994,6 +2165,8 @@ function dashboardKey(raw: string): string {
 async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof createUsageStore>, invalidateLogs: () => void) {
 	await ctx.ui.custom<void>((ui, theme, _keys, done) => {
 		let data: DashboardData | undefined;
+		let level: DrillLevel | undefined;
+		let details: string[] = [];
 		let page: DashboardPage = '总览';
 		let period: DashboardPeriod = '近 7 天';
 		let custom: TimeRange | undefined;
@@ -2020,20 +2193,54 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 			}
 			page = next;
 			if (!data) return;
-			items = dashboardItems(data, page);
-			if (page !== '趋势') {
-				for (const item of items) item.label = item.label.replace(/[\x00-\x1f\x7f-\x9f]/g, '');
-			}
-			peak = items.reduce((max, item) => 'totals' in item ? Math.max(max, item.totals.cost) : max, 0);
 			const up = data.upstream;
 			notes = page === '缓存' ? cacheNotes(data.rows, data.totals)
 				: page === '上游' ? [`捕获 ${up.count}   覆盖率 ${up.coverage}   有效返回率 ${up.returnRate}   一致率 ${up.rate}`,
 					`一致 ${up.matched}   不一致 ${up.mismatch}   未返回 ${up.missing}   请求未知 ${up.unidentified}`] : [];
+			setItems(dashboardItems(data, page));
+		}
+
+		function setItems(next: DashboardItem[]) {
+			items = next;
+			peak = 0;
+			for (const item of items) {
+				item.label = item.label.replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+				if ('totals' in item) peak = Math.max(peak, item.totals.cost);
+			}
 			updateList();
+		}
+
+		// Preserve the actual ordered rows and viewport. Esc never re-queries a changing log.
+		function snapshot() {
+			return { level, items, visible, filter, sort, selected, offset, notes, peak };
+		}
+		const parents: ReturnType<typeof snapshot>[] = [];
+		function back() {
+			const parent = parents.pop();
+			if (parent) ({ level, items, visible, filter, sort, selected, offset, notes, peak } = parent);
+		}
+
+		function openItem(data: DashboardData, detailOnly: boolean) {
+			const item = visible[selected];
+			if (!item) return;
+			const next = detailOnly ? undefined : drillInto(data, page, level, item);
+			if (!next) {
+				mode = 'detail';
+				scroll = 0;
+				details = drillDetails(item, level);
+				return;
+			}
+			parents.push(snapshot());
+			level = next;
+			filter = '';
+			sort = 0;
+			notes = next.notes ?? [];
+			setItems(next.items);
 		}
 
 		async function load() {
 			const ticket = ++sequence;
+			while (parents.length) back();
 			const range = period === '自定义' ? custom! : dashboardRange(period, new Date());
 			data = undefined;
 			error = '';
@@ -2071,8 +2278,9 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 			const lines = [header, tabs];
 			if (!compact) lines.push(rail);
 			if (data.incomplete) lines.push(theme.fg('warning', '部分日志无法读取 · 统计不完整'));
+			if (data.missingChildren) lines.push(theme.fg('warning', '子任务日志缺失 · 仅统计已记录用量'));
 			if (mode === 'search' || mode === 'dates') {
-				lines.push(accent(mode === 'dates' ? '自定义日期' : '搜索 · ' + page));
+				lines.push(accent(mode === 'dates' ? '自定义日期' : '搜索 · ' + (level?.name ?? page)));
 				if (mode === 'dates') lines.push(...wrapPlain('YYYY-MM-DD YYYY-MM-DD  含起止两天', w));
 				lines.push('› ' + input.slice(-Math.max(1, w - 4)) + accent('▏'));
 				if (error) lines.push(theme.fg('warning', error));
@@ -2080,8 +2288,8 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 				return frame(lines);
 			}
 			if (mode === 'detail' || mode === 'help') {
-				lines.push(accent(mode === 'help' ? '快捷键' : page + ' · 详情'));
-				const content = (mode === 'help' ? dashboardHelp : itemDetails(visible[selected]))
+				lines.push(accent(mode === 'help' ? '快捷键' : (level?.name ?? page) + ' · 详情'));
+				const content = (mode === 'help' ? dashboardHelp : details)
 					.flatMap(s => wrapPlain(s.replace(/[\x00-\x1f\x7f-\x9f]/g, ''), w));
 				const room = Math.max(1, height - lines.length - 2);
 				maxScroll = Math.max(0, content.length - room);
@@ -2090,33 +2298,44 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 				return frame(lines);
 			}
 			const t = data.totals;
-			const values = [totalCost(t), String(t.requests), hitRate(t), data.upstream.rate];
-			if (!compact) {
-				const span = Math.floor(w / 4);
-				lines.push(muted(['API 等效费用', '请求次数', '缓存命中率', '上游一致率'].map(s => fitPlain(s, span)).join('')));
-				lines.push(values.map((s, i) => padAnsi(i === 2 ? styleCache(theme, t) : s === '—' ? muted(s) : boldOf(theme, s), span)).join(''));
-			} else lines.push(accent(values[0]) + '  ' + t.requests + ' 请求  ' + styleCache(theme, t));
-			if (w < 68 && height >= 15) lines.push(muted(localDayKey(data.range.since) + ' — ' + localDayKey(data.range.until - 1)));
-			if ((page === '总览' || page === '趋势') && height >= 16) {
-				lines.push(muted(data.monthly ? '月费用  ' : '日费用  ') + dashboardTrend(data.trend, Math.max(1, w - 10), theme));
+			if (level) {
+				const p = level.parent;
+				const count = 'pair' in p ? p.pair.count + ' 捕获' : p.totals.requests + ' 请求';
+				const cost = totalCost('pair' in p ? p.pair : p.totals);
+				lines.push(accent('详情 · ' + level.name) + muted('  /  ' + p.label));
+				lines.push(accent(cost) + '   ' + count + ('totals' in p ? '   命中 ' + styleCache(theme, p.totals) : ''));
+			} else {
+				const values = [totalCost(t), String(t.requests), hitRate(t), data.upstream.rate];
+				if (!compact) {
+					const span = Math.floor(w / 4);
+					lines.push(muted(['API 等效费用', '请求次数', '缓存命中率', '上游一致率'].map(s => fitPlain(s, span)).join('')));
+					lines.push(values.map((s, i) => padAnsi(i === 2 ? styleCache(theme, t) : s === '—' ? muted(s) : boldOf(theme, s), span)).join(''));
+				} else lines.push(accent(values[0]) + '  ' + t.requests + ' 请求  ' + styleCache(theme, t));
+				if (w < 68 && height >= 15) lines.push(muted(localDayKey(data.range.since) + ' — ' + localDayKey(data.range.until - 1)));
+				if ((page === '总览' || page === '趋势') && height >= 16) {
+					lines.push(muted(data.monthly ? '月费用  ' : '日费用  ') + dashboardTrend(data.trend, Math.max(1, w - 10), theme));
+				}
 			}
 			for (const note of notes) {
 				const wrapped = wrapPlain(note, w);
 				if (lines.length + wrapped.length <= height - 6) lines.push(...wrapped);
 			}
 			if (!compact) lines.push(rail);
-			const name = page === '总览' ? '项目排名' : page === '趋势' ? (data.monthly ? '月度趋势' : '每日趋势') : page;
+			const name = level ? '本层' : page === '总览' ? '项目排名' : page === '趋势' ? (data.monthly ? '月度趋势' : '每日趋势') : page;
 			const pos = (visible.length ? selected + 1 : 0) + '/' + visible.length;
 			lines.push(accent(name) + muted('  ' + pos + '  ' + dashboardSorts[sort] + (filter ? '  /' + filter : '')));
-			const footer = [
+			const footer = (level ? [
+				'← 返回  ↑↓ 选择  Enter 查看  D 汇总  / 搜索  S 排序  ? 帮助  Esc 返回',
+				'← 返回  Enter 查看  / 搜索  ? 帮助', '← 返回  ? 帮助',
+			] : [
 				'←→ 页面  ↑↓ 选择  Tab 时间  C 日期  Enter 详情  / 搜索  S 排序  R 刷新  ? 帮助  Esc 退出',
 				'←→ 页面  Tab 时间  Enter 详情  / 搜索  S 排序  R 刷新  ? 帮助  Esc 退出',
 				'←→ 页面  Tab 时间  Enter 详情  ? 帮助  Esc 退出',
 				'? 帮助  Esc 退出',
-			].find(text => plainWidth(text) <= w) ?? 'Esc';
+			]).find(text => plainWidth(text) <= w) ?? 'Esc';
 			capacity = Math.max(1, height - lines.length - 3);
 			offset = Math.max(0, Math.min(Math.max(selected - capacity + 1, offset), selected, visible.length - capacity));
-			if (visible.length) lines.push(...dashboardTable(visible.slice(offset, offset + capacity), page, w, theme, selected - offset, peak));
+			if (visible.length) lines.push(...dashboardTable(visible.slice(offset, offset + capacity), page, w, theme, selected - offset, peak, level));
 			else lines.push(muted(filter ? '无匹配记录 · Esc 清除搜索' : page === '上游' ? '暂无上游捕获记录' : '此范围暂无记录'));
 			while (lines.length < height - 2) lines.push('');
 			lines.push(rail, muted(footer));
@@ -2132,6 +2351,7 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 				if (key === 'escape') {
 					if (mode !== 'list') { mode = 'list'; error = ''; }
 					else if (filter) { filter = ''; updateList(); }
+					else if (level) back();
 					else { sequence++; done(); return; }
 				} else if (mode === 'search' || mode === 'dates') {
 					error = '';
@@ -2162,12 +2382,14 @@ async function openDashboard(ctx: ExtensionContext, store: ReturnType<typeof cre
 					if (next === '自定义') { if (!data) return; mode = 'dates'; input = ''; }
 					else { period = next; return load(); }
 				} else if (!data) return;
+				else if (level && key === 'left') back();
+				else if (level && key === 'right') openItem(data, false);
 				else if (key === 'left' || key === 'right') {
 					const i = dashboardPages.indexOf(page);
 					changePage(dashboardPages[(i + (key === 'left' ? -1 : 1) + dashboardPages.length) % dashboardPages.length]);
 				} else if (key === 'up' || key === 'pgup') selected = Math.max(0, selected - (key === 'up' ? 1 : capacity));
 				else if (key === 'down' || key === 'pgdown') selected = Math.max(0, Math.min(visible.length - 1, selected + (key === 'down' ? 1 : capacity)));
-				else if (key === 'enter' && visible.length) { mode = 'detail'; scroll = 0; }
+				else if (key === 'enter' || key.toLowerCase() === 'd') openItem(data, key !== 'enter');
 				else if (key === '?') { mode = 'help'; scroll = 0; }
 				else if (key === '/') { mode = 'search'; input = filter; }
 				else if (key.toLowerCase() === 's') { sort = (sort + 1) % dashboardSorts.length; updateList(); }
