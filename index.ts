@@ -1639,6 +1639,12 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 		},
 	}));
 
+	function displayReport(content: string, details?: ReportModel) {
+		return pi.sendMessage({
+			customType: 'ccusage-report', content, details, display: true, excludeFromContext: true,
+		}, { triggerTurn: false });
+	}
+
 	pi.registerCommand('ccusage', {
 		description: '用量总览、报表和卡片设置 · /ccusage help',
 		getArgumentCompletions(prefix) {
@@ -1716,7 +1722,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 					...widgetOptions.map(([name, description]) => '  ' + name + '  ' + description),
 					'别名：今日 = today · day = daily · up = upstream · ? = help',
 				].join('\n');
-				await pi.sendMessage({ customType: 'ccusage-report', content, display: true }, { triggerTurn: false });
+				await displayReport(content);
 				return;
 			}
 			if (sub === 'widget') {
@@ -1750,12 +1756,7 @@ export default function ccusageMeter(pi: ExtensionAPI) {
 				return;
 			}
 			const report = await buildReport(ctx, sub || 'overview', parts[1], upstreamArgs);
-			await pi.sendMessage({
-				customType: 'ccusage-report',
-				content: renderPlainFallback(report),
-				display: true,
-				details: report,
-			}, { triggerTurn: false });
+			await displayReport(renderPlainFallback(report), report);
 		},
 	});
 

@@ -54,6 +54,7 @@ function fixture(t, palette = theme) {
 		async run(args = '') { message = undefined; await command.handler(args, ctx); return message?.details; },
 		text: (width = 96) => renderer(message, {}, palette).render(width).join('\n'),
 		plain: () => message.content,
+		message: () => message,
 		complete: prefix => command.getArgumentCompletions(prefix)?.map(item => item.value),
 	};
 }
@@ -72,6 +73,16 @@ function upstream(responseId, reported = 'model') {
 function lines(...records) {
 	return records.map(record => JSON.stringify(record)).join('\n') + '\n';
 }
+
+test('help and long reports remain visible but excluded from subsequent model context', async t => {
+	const f = fixture(t);
+	for (const [command, label] of [['help', '用量总览'], ['daily 365', '近365天合计']]) {
+		await f.run(command);
+		assert.ok(f.text(110).includes(label));
+		assert.equal(f.message().display, true);
+		assert.equal(f.message().excludeFromContext, true);
+	}
+});
 
 test('disk, pending branch and repeated captures count once across every view', async t => {
 	const f = fixture(t);
