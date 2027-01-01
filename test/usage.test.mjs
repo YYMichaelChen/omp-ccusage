@@ -475,6 +475,70 @@ test('efficiency never infers context or costs and leaves undefined ratios unkno
 	assert.doesNotMatch(f.plain(), /NaN|Infinity/);
 });
 
+for (const [costs, threshold, expected, notify] of [
+	[[0.7, 0.2, 0.1], '1', 1, true],
+	[[0.7, 0.1, 0.2], '1', 1, true],
+	[[0.7, 0.2, 0.099], '1', 0.999, false],
+	[[0.7, 0.2, 0.101], '1', 1.001, true],
+	[[0.3, 0.6], '0.9', 0.9, true],
+	[[1e-7, 2e-7], '0.0000003', 3e-7, true],
+	// The projected number rounds to 1, but the recorded decimal sum is still below it.
+	[[0.7, 0.2, 0.09999999999999999], '1', 1, false],
+]) {
+	test('turn and daily alerts use unrounded costs: ' + costs.join(' + ') + ' vs ' + threshold, async t => {
+		const f = fixture(t);
+		t.mock.timers.enable({ apis: ['Date'], now: +new Date(2025, 6, 2, 12) });
+		await f.run('alerts turn ' + threshold);
+		await f.run('alerts daily ' + threshold);
+		f.notifications.length = 0;
+		f.branch.push(prompt('start'));
+		for (const [i, cost] of costs.entries()) {
+			assert.deepEqual(f.notifications, []);
+			f.branch.push(usage('e' + i, 'r' + i, cost));
+			await f.event('turn_end');
+		}
+		assert.equal(f.notifications.length, notify ? 1 : 0);
+		if (notify) assert.match(f.notifications[0], /本轮费用 .*今日费用 /);
+		for (const mode of ['turn', 'today']) assert.equal((await f.run(mode)).summary[0].totals.cost, expected);
+	});
+}
+
+for (const [diskCost, pending] of [[0.2, 0.1], [0.1, 0.2]]) {
+	test('daily threshold survives incremental, rebuilt and exported totals with disk cost ' + diskCost, async t => {
+		const f = fixture(t);
+		t.mock.timers.enable({ apis: ['Date'], now: +new Date(2025, 6, 2, 12) });
+		await f.run('alerts daily 1');
+		const first = usage('a', 'a', 0.7);
+		const last = usage('c', 'c', pending);
+		fs.writeFileSync(f.file, lines(first, upstream('a'), usage('b', 'b', diskCost), upstream('b')));
+		f.branch.push(prompt('start'), first);
+		await f.event('session_start');
+		f.notifications.length = 0;
+		f.branch.push(last, upstream('c'));
+		await f.event('message_end', { message: last.message });
+		await f.event('turn_end');
+		assert.match(f.notifications[0], /今日费用 \$1\.00/);
+		fs.appendFileSync(f.file, lines(last, upstream('c')));
+		await f.run('refresh');
+		t.mock.timers.tick(301000);
+		await f.event('turn_end');
+		assert.equal(f.notifications.filter(s => s.includes('今日费用')).length, 1);
+		assert.equal((await f.run('today')).summary[0].totals.cost, 1);
+		let target;
+		f.ctx.ui.confirm = async (_, file) => { target = file; return true; };
+		await f.run('export json 1');
+		const { records } = JSON.parse(fs.readFileSync(target, 'utf8'));
+		for (const section of ['total', 'daily', 'model', 'provider', 'cache', 'upstream']) {
+			assert.equal(records.find(r => r.section === section).costUsd, 1, section);
+		}
+		// Fresh monitor, same data: the branch-first rescan must also trigger.
+		f.load();
+		f.notifications.length = 0;
+		await f.event('turn_end');
+		assert.match(f.notifications[0], /今日费用 \$1\.00/);
+	});
+}
+
 test('daily alerts share the card scan window but include pending usage immediately', async t => {
 	const f = fixture(t);
 	t.mock.timers.enable({ apis: ['Date'], now: +new Date(2025, 6, 2, 12) });

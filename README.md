@@ -43,20 +43,25 @@
 
 ### 方式一：通过 omp 插件管理器安装（推荐）
 
-直接从 GitHub 安装最新版：
+**安装正式版（固定标签）**
 
-```bash
-omp plugin install github:YYMichaelChen/omp-ccusage
-```
-
-安装[正式版 v0.1.1](https://github.com/YYMichaelChen/omp-ccusage/releases/tag/v0.1.1)：
+例如安装 [v0.1.1](https://github.com/YYMichaelChen/omp-ccusage/releases/tag/v0.1.1)：
 
 ```bash
 omp plugin install github:YYMichaelChen/omp-ccusage#v0.1.1
 ```
 
-安装后在 omp 会话中执行 `/reload`（或重新打开会话）即可生效。
-以后升级执行 `omp plugin upgrade omp-ccusage`。
+固定标签后，`omp plugin upgrade omp-ccusage` 不会自动切换到更新的标签。要升级正式版，请在 [Releases](https://github.com/YYMichaelChen/omp-ccusage/releases) 确认目标标签，替换上面命令中 `#` 后的版本号，再执行安装命令，无需先卸载。
+
+**跟随主分支（可能包含开发版）**
+
+首次安装主分支或从固定标签切回主分支，执行不带 `#标签` 的命令：
+
+```bash
+omp plugin install github:YYMichaelChen/omp-ccusage
+```
+
+之后使用 `omp plugin upgrade omp-ccusage` 更新主分支。安装或切换后，用 `omp plugin list` 确认版本，并在会话中执行 `/reload` 或重新打开会话。
 
 ### 方式二：手动放到用户扩展目录
 
@@ -129,7 +134,7 @@ omp plugin link <本地仓库路径>
 /ccusage alerts cooldown 300
 ```
 
-依次为本轮请求数、本轮和今日 API 等效费用（美元）、同服务商同模型连续 3 次主请求命中率低于 60%、同服务商同请求模型的上游返回名变化、同类提醒冷却秒数（默认 300）。请求数和费用达到阈值即提示；零输入、Token 未报告或缓存读取未报告都会打断低命中序列。连续次数至少 2，冷却时间为正整数。
+依次为本轮请求数、本轮和今日 API 等效费用（美元）、同服务商同模型连续 3 次主请求命中率低于 60%、同服务商同请求模型的上游返回名变化、同类提醒冷却秒数（默认 300）。请求数和费用达到阈值即提示。费用按日志记录的十进制金额累加，不按卡片显示值取整。例如阈值为 1 美元时，0.999 美元不会触发提醒。零输入、Token 未报告或缓存读取未报告都会打断低命中序列。连续次数至少 2，冷却时间为正整数。
 
 在 omp 每次模型轮结束时检查，只发本地通知，不请求模型。每条规则在本次加载期间记住最近 4096 个触发事件，记忆范围内的相同用户轮次、自然日、低命中序列或上游变化只提醒一次；冷却期间不补发。重新访问更早的轮次时可能再次提醒。隐藏卡片不影响提醒。今日费用提醒和卡片共用 15 秒的日志缓存，当前分支的新增用量立即计入，其他会话在缓存到期后的下一次检查时同步。用 `/ccusage alerts daily off` 停用单项，`/ccusage alerts off` 关闭全部。设置保存在当前配置目录的 `ccusage.json`。
 

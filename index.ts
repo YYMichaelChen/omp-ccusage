@@ -535,7 +535,7 @@ function buildUpstreamSummary(obs: LinkedCapture[], rows: UsageRow[]): UpstreamS
 		p.count += 1;
 		const cost = o.record?.usage.cost;
 		if (cost === undefined) p.unknownCosts = (p.unknownCosts ?? 0) + 1;
-		else p.cost += cost;
+		else addCost(p, cost);
 		pairMap.set(key, p);
 	}
 	const pairs = [...pairMap.values()].sort((a, b) => b.count - a.count || b.cost - a.cost);
@@ -568,7 +568,7 @@ function upstreamReport(data: SessionData, scope: string, filter: string | undef
 	if (filtered) {
 		const total: UpstreamPair = { cost: 0, count: selected.length, unknownCosts: 0 };
 		for (const pair of filtered) {
-			total.cost += pair.cost;
+			addCost(total, pair);
 			total.unknownCosts = (total.unknownCosts ?? 0) + (pair.unknownCosts ?? 0);
 		}
 		notes.push(`筛选：${label} ${selected.length} 条 · 涉及费用 ${totalCost(total)}`);
@@ -591,6 +591,65 @@ function upstreamReport(data: SessionData, scope: string, filter: string | undef
 	return { kind: 'upstream', subtitle: scope + (label ? ' · ' + label : '') + ' · ' + limit + ' 条', upSummary, recent, filtered, notes };
 }
 
+// Use the decimal spelling of each logged amount, including sub-cent and
+// scientific notation. Keep the exact sum outside the serializable report:
+// the numeric cost is a projection, never the input to the next addition.
+type Cost = { cost: number };
+type Decimal = { readonly units: bigint; readonly exponent: number };
+const exactCosts = new WeakMap<Cost, Decimal>();
+
+function decimal(value: number): Decimal {
+	if (Number.isSafeInteger(value)) return { units: BigInt(value), exponent: 0 };
+	const text = String(value);
+	const e = text.indexOf('e');
+	const digits = e < 0 ? text : text.slice(0, e);
+	const point = digits.indexOf('.');
+	const places = point < 0 ? 0 : digits.length - point - 1;
+	return { units: BigInt(digits.replace('.', '')), exponent: (e < 0 ? 0 : Number(text.slice(e + 1))) - places };
+}
+
+function unitsAt(amount: Decimal, exponent: number): bigint {
+	return amount.exponent === exponent ? amount.units : amount.units * 10n ** BigInt(amount.exponent - exponent);
+}
+
+function addCost(target: Cost, value: number | Cost): void {
+	const cost = typeof value === 'number' ? value : value.cost;
+	if (!cost) return;
+	const part = typeof value === 'number' ? undefined : exactCosts.get(value);
+	const previous = exactCosts.get(target);
+	if (!previous && !part && !target.cost) {
+		target.cost = cost;
+		return;
+	}
+	if (!previous && !part && Number.isSafeInteger(target.cost) && Number.isSafeInteger(cost) && Number.isSafeInteger(target.cost + cost)) {
+		target.cost += cost;
+		return;
+	}
+	const a = previous ?? decimal(target.cost);
+	const b = part ?? decimal(cost);
+	const exponent = Math.min(a.exponent, b.exponent);
+	const units = unitsAt(a, exponent) + unitsAt(b, exponent);
+	exactCosts.set(target, { units, exponent });
+	target.cost = Number(`${units}e${exponent}`);
+}
+
+function reachedCost(total: Totals, threshold: number): boolean {
+	// A genuinely smaller decimal sum can round to the threshold as a double.
+	if (total.cost !== threshold) return total.cost > threshold;
+	const sum = exactCosts.get(total);
+	if (!sum) return true;
+	const limit = decimal(threshold);
+	const exponent = Math.min(sum.exponent, limit.exponent);
+	return unitsAt(sum, exponent) >= unitsAt(limit, exponent);
+}
+
+function snapshotTotals(total: Totals): Totals {
+	const copy = { ...total };
+	const sum = exactCosts.get(total);
+	if (sum) exactCosts.set(copy, sum);
+	return copy;
+}
+
 function addUsage(t: Totals, row: UsageRow): void {
 	const u = row.usage;
 	const count = row.requests ?? 1;
@@ -602,7 +661,7 @@ function addUsage(t: Totals, row: UsageRow): void {
 	if (u.tokensMissing) t.unknownTokens = (t.unknownTokens ?? 0) + count;
 	if (u.cacheReadMissing) t.unknownCacheReads = (t.unknownCacheReads ?? 0) + count;
 	if (u.cost === undefined) t.unknownCosts = (t.unknownCosts ?? 0) + count;
-	else t.cost += u.cost;
+	else addCost(t, u.cost);
 }
 
 function emptyTotals(): Totals {
@@ -670,8 +729,8 @@ function monthKey(date: Date): string {
 }
 
 function cacheCosts(rows: UsageRow[]) {
-	let read: number | undefined = 0;
-	let write: number | undefined = 0;
+	let read: Cost | undefined = { cost: 0 };
+	let write: Cost | undefined = { cost: 0 };
 	let saved: number | undefined = 0;
 	for (const { usage, prices, requests } of rows) {
 		if (usage.tokensMissing) return { read: undefined, write: undefined, saved: undefined };
@@ -680,13 +739,15 @@ function cacheCosts(rows: UsageRow[]) {
 		if (!cached) continue;
 		const rc = usage.cacheRead ? prices?.read : 0;
 		const wc = usage.cacheWrite ? prices?.write : 0;
-		read = read === undefined || rc === undefined ? undefined : read + rc;
-		write = write === undefined || wc === undefined ? undefined : write + wc;
+		if (rc === undefined) read = undefined;
+		else if (read) addCost(read, rc);
+		if (wc === undefined) write = undefined;
+		else if (write) addCost(write, wc);
 		// Do not infer a unit price across requests, tiers or task rollups.
 		if (!usage.input || !prices?.input || requests !== undefined || rc === undefined || wc === undefined) saved = undefined;
 		else if (saved !== undefined) saved += cached * (prices.input / usage.input) - rc - wc;
 	}
-	return { read, write, saved };
+	return { read: read?.cost, write: write?.cost, saved };
 }
 
 function cacheNotes(rows: UsageRow[], totals: Totals): string[] {
@@ -1530,10 +1591,10 @@ class LiveTotals {
 		}
 		// Only the synchronous alert check consumes these rows. A mounted widget
 		// must instead retain immutable totals until the next successful refresh.
-		const branch: BranchSnapshot = { rows: this.rows, obs: data.obs, turn: { ...this.turn }, turns,
+		const branch: BranchSnapshot = { rows: this.rows, obs: data.obs, turn: snapshotTotals(this.turn), turns,
 			currentTurnId: current?.turnId, latest: data.obs.at(-1), origin: data.origin };
 		if (!disk) this.day = undefined;
-		const snap = disk && { turn: branch.turn, session: { ...this.totals }, today: { ...this.daily(disk, now, added) }, up: branch.latest };
+		const snap = disk && { turn: branch.turn, session: { ...this.totals }, today: snapshotTotals(this.daily(disk, now, added)), up: branch.latest };
 		return { branch, snap };
 	}
 }
@@ -2395,7 +2456,7 @@ function dashboardTrend(series: MetricRow[], width: number, theme: ThemeLike): s
 	for (let i = 0; i < series.length; i++) {
 		const slot = costs[Math.floor(i * points / series.length)];
 		const t = series[series.length - 1 - i].totals;
-		slot.cost += t.cost;
+		addCost(slot, t);
 		if (t.unknownCosts) slot.missing = true;
 	}
 	const peak = Math.max(0, ...costs.map(s => s.cost));
@@ -3058,8 +3119,8 @@ function createAlertMonitor() {
 		}
 		const turn = session + '\0' + (branch.currentTurnId || branch.turns);
 		if (rules.requests && branch.turn.requests >= rules.requests) emit('requests', turn, '本轮 ' + branch.turn.requests + ' 请求');
-		if (rules.turn && branch.turn.cost >= rules.turn) emit('turn', turn, '本轮费用 ' + totalCost(branch.turn));
-		if (rules.daily && today && today.cost >= rules.daily) emit('daily', localDayKey(+now), '今日费用 ' + totalCost(today));
+		if (rules.turn && reachedCost(branch.turn, rules.turn)) emit('turn', turn, '本轮费用 ' + totalCost(branch.turn));
+		if (rules.daily && today && reachedCost(today, rules.daily)) emit('daily', localDayKey(+now), '今日费用 ' + totalCost(today));
 		if (rules.cache || rules.upstream) {
 			let current: UsageRow | undefined;
 			for (let i = branch.rows.length - 1; i >= 0; i--) {
